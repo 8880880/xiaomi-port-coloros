@@ -70,10 +70,20 @@ jobs:
             sudo install -m 755 "/tmp/${bin}" "/usr/local/bin/${bin}"
           done
 
-          git clone --depth 1 https://github.com/Familyye/OplusUpdater.git /tmp/OplusUpdater
-          (cd /tmp/OplusUpdater && go build -o /tmp/oplus-updater ./cmd/updater)
-          sudo install -m 755 /tmp/oplus-updater /usr/local/bin/oplus-updater
+          # oplus-updater 仅在用 oplus: 动态查询时才需要，构建失败不影响直链下载
+          ( git clone --depth 1 https://github.com/Familyye/OplusUpdater.git /tmp/OplusUpdater \
+            && (cd /tmp/OplusUpdater && go build -o /tmp/oplus-updater ./cmd/updater) \
+            && sudo install -m 755 /tmp/oplus-updater /usr/local/bin/oplus-updater ) || echo "oplus-updater 构建失败，跳过（不影响直链下载）"
           rm -rf /tmp/pdg.tar.gz /tmp/payload-dumper-go /tmp/OplusUpdater /tmp/oplus-updater
+
+      - name: 工具能力检查
+        run: |
+          set +e
+          echo "=== erofs-utils ==="; mkfs.erofs -V 2>&1 | head -2
+          fsck.erofs --help 2>&1 | grep -iE 'extract|overwrite' | head -5
+          echo "=== payload-dumper-go ==="; payload-dumper-go --version 2>&1 | head -2
+          echo "=== lpmake ==="; lpmake --help 2>&1 | head -3
+          df -h /
 
       - name: 下载固件
         run: bash scripts/download.sh "${{ inputs.base_rom_url }}" "${{ inputs.coloros_url }}"

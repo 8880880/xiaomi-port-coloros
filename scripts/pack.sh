@@ -12,7 +12,7 @@ KERNEL_HAS_EROFS_LZ4="${KERNEL_HAS_EROFS_LZ4:-true}"
 # 命名参数：优先 CFG_，其次直接变量，最后默认值
 DEVICE="${CFG_DEVICE_MODEL:-${DEVICE_MODEL:-cannon}}"
 SYSTEM_NAME="${CFG_DEVICE_SYSTEM_NAME:-${SYSTEM_NAME:-ColorOS}}"
-ANDROID_VER="${ANDROID_VER:-15}"
+ANDROID_VER="${ANDROID_VER:-17}"
 ANDROID_TAG="A${ANDROID_VER}"
 DATE_TAG=$(date +%y%m%d)
 
@@ -20,16 +20,18 @@ pack_partitions() {
   cd coloros
   for dir in */; do
     name="${dir%/}"
-    case "$name" in merged_my|output|META-INF) continue ;; esac
+    case "$name" in output|verify|META-INF|.mnt_*) continue ;; esac
     [ -d "$name" ] || continue
     [ -f "$name.img" ] && continue
     echo ">>> 打包 $name"
     if [ "$KERNEL_HAS_EROFS" = "true" ]; then
-      EROFS_ARGS=(-b 4096 -T 1230768000 --mount-point="/$name")
+      EROFS_ARGS=(-b 4096 -T 1230768000 --all-root --mount-point="/$name")
       [ "$KERNEL_HAS_EROFS_LZ4" = "true" ] && EROFS_ARGS+=(-zlz4)
-      if mkfs.erofs "${EROFS_ARGS[@]}" "$name.img" "$name" 2>/dev/null; then
+      if mkfs.erofs "${EROFS_ARGS[@]}" "$name.img" "$name"; then
+        ls -lh "$name.img"
         continue
       fi
+      echo "    erofs 失败，回退 ext4"
     fi
     SIZE_MB=$(($(du -sk "$name" | cut -f1) / 1024 + 100))
     make_ext4fs -s -l "${SIZE_MB}M" -a "/$name" "$name.img" "$name"
@@ -68,29 +70,45 @@ EOFB
 
 build_super() {
   PARTITIONS=()
+  total=0
+  echo ">>> 分区镜像清单"
   for img in coloros/*.img; do
+    [ -f "$img" ] || continue
     name=$(basename "$img" .img)
-    case "$name" in super|vbmeta|boot|dtbo) continue ;; esac
-    PARTITIONS+=("$name")
+    case "$name" in super|vbmeta|vbmeta_system|vbmeta_vendor|boot|init_boot|vendor_boot|dtbo) continue ;; esac
+    size=$(stat -c%s "$img")
+    total=$((total + size))
+    printf "    %-16s %8s MB\n" "$name" "$((size / 1048576))"
+    PARTITIONS+=("$name:$size")
   done
+  echo ">>> 镜像合计 $((total / 1048576)) MB / super 上限 $((SUPER_SIZE / 1048576)) MB"
+  if [ "$total" -gt "$SUPER_SIZE" ]; then
+    echo ">>> 错误: 分区合计超过 super 分区大小，lpmake 会失败。"
+    echo "    请增加 debloat 项，或减少纳入的分区。"
+    exit 1
+  fi
+
   LPM_ARGS=(
     --device-size="$SUPER_SIZE"
     --metadata-size=65536
     --metadata-slots=2
+    --block-size=4096
     --group=main:"$SUPER_SIZE"
     --output="$OUT/${DEVICE}-${SYSTEM_NAME}-${ANDROID_TAG}-${DATE_TAG}-super.img"
   )
-  for p in "${PARTITIONS[@]}"; do
-    LPM_ARGS+=(--partition="$p:readonly:0:main")
-    LPM_ARGS+=(--image="$p=coloros/$p.img")
+  for item in "${PARTITIONS[@]}"; do
+    name="${item%%:*}"
+    size="${item##*:}"
+    LPM_ARGS+=(--partition="$name:readonly:$size:main")
+    LPM_ARGS+=(--image="$name=coloros/$name.img")
   done
   lpmake "${LPM_ARGS[@]}"
+  ls -lh "$OUT"/*super.img
   echo ">>> super.img: $OUT/${DEVICE}-${SYSTEM_NAME}-${ANDROID_TAG}-${DATE_TAG}-super.img"
 }
 
 pack_partitions
 
-# 重命名 system.img
 if [ -f "coloros/system.img" ]; then
   IMG_NAME="${DEVICE}-${SYSTEM_NAME}-${ANDROID_TAG}-${DATE_TAG}-system.img"
   cp "coloros/system.img" "$OUT/$IMG_NAME"
@@ -102,3 +120,7 @@ case "$PACK_MODE" in
   super) build_super ;;
   both)  build_zip; build_super ;;
 esac
+
+echo ">>> 产物"
+ls -lh "$OUT"
+df -h .
