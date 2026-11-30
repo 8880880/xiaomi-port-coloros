@@ -88,7 +88,7 @@ done
 if [ -n "$probe_dir" ]; then
   pn=$(basename "$probe_dir")
   say "  试打包 $pn"
-  if mkfs.erofs --all-root -b 4096 -T 1230768000 -zlz4 --mount-point="/$pn" "/tmp/$pn.img" "$probe_dir" 2>&1 | tail -3 | tee -a "$REPORT"; then
+  if mkfs.erofs -zlz4 --all-root -T 1230768000 "/tmp/$pn.img" "$probe_dir" 2>&1 | tail -3 | tee -a "$REPORT"; then
     say "  ✓ mkfs.erofs 参数可用，产出 $(du -m "/tmp/$pn.img" 2>/dev/null | cut -f1) MB"
   else
     say "  ✗ mkfs.erofs 失败，参数需要调整（见上面输出）"
