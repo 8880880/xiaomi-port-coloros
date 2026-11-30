@@ -215,9 +215,11 @@ if [ -f "$SYS_IMG" ]; then
     # -----------------------------------------------------------------------
     log ""
     log "--- 7. SELinux 标签 ---"
-    LABELED=$(find "$BIN_DIR" -exec getfattr -h -n security.selinux --only-values {} \; 2>/dev/null | grep -c "u:object_r:" || true)
+    # 注意：getfattr --only-values 不输出换行，多个文件会拼成一行，
+    # 用 grep -c 只能数到 1。改用 --dump 的 "# file:" 行计数。
+    LABELED=$(getfattr -R -h -n security.selinux --dump "$BIN_DIR" 2>/dev/null | grep -c '^# file:' || true)
     TOTAL=$(find "$BIN_DIR" -mindepth 1 | wc -l)
-    log "  带标签条目: $LABELED / $TOTAL"
+    log "  带标签条目: $LABELED / $TOTAL（按 getfattr --dump 逐文件统计）"
     if [ "$LABELED" -ge $((TOTAL * 95 / 100)) ] && [ "$LABELED" -gt 0 ]; then
       pass "SELinux 标签覆盖率 >= 95%"
     else
