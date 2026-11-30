@@ -70,7 +70,17 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- 2. 逻辑分区清单与 extent ---"
-mapfile -t PARTS < <(grep -E '^[[:space:]]+Name:[[:space:]]' "$OUT_DIR/lpdump.txt" | awk '{print $2}')
+# lpdump 的 Group table 里也有 "Name:" 行（default / main），会污染分区清单，
+# 先在 Group 段之前截断，只留 Partition table。
+awk 'BEGIN{IGNORECASE=1} /^Group/{exit} {print}' "$OUT_DIR/lpdump.txt" > "$OUT_DIR/parts_section.txt"
+mapfile -t PARTS < <(
+  grep -E '^[[:space:]]+Name:[[:space:]]' "$OUT_DIR/parts_section.txt" | awk '{print $2}' | while read -r n; do
+    # 再兜一层：凡是出现在 "Group:" 后面的名字都是组名，不是分区
+    if grep -qE "^[[:space:]]+Group:[[:space:]]+${n}\$" "$OUT_DIR/parts_section.txt"; then continue; fi
+    if [ "$n" = "default" ]; then continue; fi
+    echo "$n"
+  done
+)
 PART_COUNT=${#PARTS[@]}
 log "  分区数: $PART_COUNT"
 log "  清单: ${PARTS[*]:-<空>}"
@@ -242,22 +252,41 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 8. system_dlkm 来源
+# 8. system_dlkm 一致性
+#   注意：不假设 system_dlkm 里一定有 .ko。部分机型（如 HyperOS 底包）的
+#   system_dlkm 只有 etc/ 这几个文件，模块全在 vendor_dlkm，这是合法的。
+#   正确的不变量是：打包出来的内容必须与待打包源树一致。
 # ---------------------------------------------------------------------------
 log ""
-log "--- 8. system_dlkm ---"
+log "--- 8. system_dlkm 与源树一致性 ---"
 SDLKM="$TMP/unpack/system_dlkm.img"
+SRC_SDLKM="work/coloros/system_dlkm"
 if [ -f "$SDLKM" ]; then
   pass "system_dlkm 已打进 super（$(stat -c%s "$SDLKM") 字节）"
   mkdir -p "$TMP/sdlkm"
-  modules=$(fsck.erofs --path=/lib/modules --extract="$TMP/sdlkm" "$SDLKM" >/dev/null 2>&1 && find "$TMP/sdlkm" -name '*.ko' | wc -l || echo 0)
-  nfiles=$(find "$TMP/sdlkm" -type f 2>/dev/null | wc -l)
-  log "  文件数: $nfiles，其中 .ko: $modules"
-  if [ "$nfiles" -gt 0 ]; then
-    pass "system_dlkm 非空（$nfiles 个文件 / $modules 个 .ko）"
-    [ "$modules" -eq 0 ] && log "  注意: 没有 .ko，模块可能在 vendor_dlkm，本身不算错误"
+  if fsck.erofs --xattrs --extract="$TMP/sdlkm" "$SDLKM" >>"$REPORT" 2>&1; then
+    packed_files=$(find "$TMP/sdlkm" -type f 2>/dev/null | wc -l)
+    packed_ko=$(find "$TMP/sdlkm" -name '*.ko' 2>/dev/null | wc -l)
+    if [ -d "$SRC_SDLKM" ]; then
+      src_files=$(find "$SRC_SDLKM" -type f 2>/dev/null | wc -l)
+      src_ko=$(find "$SRC_SDLKM" -name '*.ko' 2>/dev/null | wc -l)
+      log "  回读文件数 $packed_files（.ko $packed_ko） / 源树 $src_files（.ko $src_ko）"
+      if [ "$packed_files" -eq "$src_files" ]; then
+        pass "system_dlkm 与源树文件数一致"
+      else
+        fail "system_dlkm 与源树不一致：$packed_files != $src_files"
+      fi
+      if [ "$src_files" -eq 0 ]; then
+        fail "源树 work/coloros/system_dlkm 就是空的，需查合并阶段"
+      elif [ "$packed_ko" -eq 0 ]; then
+        log "  说明: 没有 .ko，底包 system_dlkm 本身只含 etc/，模块在 vendor_dlkm，属配置预期"
+      fi
+    else
+      log "  源树不存在，跳过一致性比对（仅报告内容）"
+      [ "$packed_files" -gt 0 ] && pass "system_dlkm 非空" || fail "system_dlkm 为空"
+    fi
   else
-    fail "system_dlkm 解出来是空的"
+    fail "system_dlkm 解包失败"
   fi
 else
   fail "回读结果里没有 system_dlkm.img"
