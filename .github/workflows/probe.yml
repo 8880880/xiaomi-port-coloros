@@ -1,0 +1,75 @@
+name: Probe Donor Link
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: 环境与磁盘
+        run: |
+          echo "=== df ==="
+          df -h
+          echo "=== nproc/mem ==="
+          nproc; free -h
+          echo "=== 工具 ==="
+          for b in aria2c unzip 7z python3 curl openssl; do printf "%-10s " "$b"; command -v $b || echo MISSING; done
+
+      - name: 磁盘清理（与主流程一致）
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/share/chromium || true
+          df -h /
+
+      - name: 测试 OPPO downloadCheck 直连
+        run: |
+          U='https://component-ota-cn.allawntech.com/downloadCheck?c=cff64e12a2b7ac2e2d95bf8f5daad61f&p=a6c78fdd3654888b3cced4a64599656dc225abe34c6f54f5d7eb5bba9f2b59c3bbba6adee22c3276e939d3282179&d=e181cd82745f88956e8098ec0182623bca30a2a51b7b03ead6e04ce9ca7400d5b4e921c5b4276d&g=10eab6008d5642cf42abd2aa41f847cb&id=6b02830f7d8131017f15afea&taste=0&supportDLTaste=0&mode=1&tr=manual&s=4ead851999e9ce644321959a74b308d3'
+          echo "--- body ---"
+          curl -sS --max-time 30 "$U" | head -c 300 || true
+          echo
+
+      - name: 测试 romprovider 中转
+        run: |
+          P='https://romprovider.com/wp-content/plugins/download-handler.php?action=download&url=https%3A%2F%2Fcomponent-ota-cn.allawntech.com%2FdownloadCheck%3Fc%3Dcff64e12a2b7ac2e2d95bf8f5daad61f%26p%3Da6c78fdd3654888b3cced4a64599656dc225abe34c6f54f5d7eb5bba9f2b59c3bbba6adee22c3276e939d3282179%26d%3De181cd82745f88956e8098ec0182623bca30a2a51b7b03ead6e04ce9ca7400d5b4e921c5b4276d%26g%3D10eab6008d5642cf42abd2aa41f847cb%26id%3D6b02830f7d8131017f15afea%26taste%3D0%26supportDLTaste%3D0%26mode%3D1%26tr%3Dmanual%26s%3D4ead851999e9ce644321959a74b308d3'
+          echo "--- headers ---"
+          curl -sS -o /dev/null -D - --max-time 40 "$P" | grep -iE '^HTTP|^location|^content-length' || true
+          LOC=$(curl -sS -o /dev/null -w '%{redirect_url}' --max-time 40 "$P")
+          echo "LOC=${LOC:0:160}..."
+          echo "$LOC" > /tmp/loc.txt
+
+      - name: 测速（前 200MB）
+        run: |
+          LOC=$(cat /tmp/loc.txt)
+          timeout 90 curl -sS -L -o /tmp/probe.bin -w 'code=%{http_code} size=%{size_download} speed=%{speed_download} time=%{time_total}\n' \
+            -r 0-209715199 "$LOC" || true
+          ls -lh /tmp/probe.bin 2>/dev/null || true
+          echo "--- 断点续传测试 ---"
+          timeout 60 curl -sS -L -C - -o /tmp/probe.bin -w 'resume code=%{http_code} size=%{size_download}\n' \
+            -r 209715200-314572799 "$LOC" || true
+          ls -lh /tmp/probe.bin 2>/dev/null || true
+
+      - name: 包内结构
+        run: |
+          LOC=$(cat /tmp/loc.txt)
+          echo "--- 拉取 zip 尾部目录区 ---"
+          SIZE=10872292925
+          START=$((SIZE - 2000000))
+          timeout 120 curl -sS -L -o /tmp/tail.bin -r ${START}-$((SIZE-1)) "$LOC" || true
+          ls -lh /tmp/tail.bin
+          tail -c 1200000 /tmp/tail.bin > /tmp/tail2.bin
+          python3 - <<'PY'
+          import zipfile, io
+          data = open('/tmp/tail2.bin','rb').read()
+          i = data.rfind(b'PK\x05\x06')
+          if i < 0:
+              print("no EOCD found"); raise SystemExit
+          eocd = data[i:]
+          import struct
+          cd_size, cd_off = struct.unpack('<II', eocd[12:20])
+          print("entries:", struct.unpack('<H', eocd[10:12])[0], "cd_size", cd_size, "cd_off", cd_off)
+          # 只打印 EOCD 里能推断的条目名（若目录区在尾部范围内）
+          names = __import__('re').findall(rb'PK\x01\x02.{42}([\x20-\x7e]{3,120})', data)
+          for n in names[:40]:
+              print(n.decode('latin1'))
+          PY
