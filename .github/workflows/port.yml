@@ -49,6 +49,8 @@ jobs:
                       if isinstance(v, dict):
                           walk(key, v)
                       else:
+                          if isinstance(v, list):
+                              v = ",".join(str(x) for x in v)
                           f.write(f"CFG_{key}={v}\n")
               walk("", cfg)
           PYEOF
@@ -98,6 +100,7 @@ jobs:
         env:
           KERNEL_SOURCE_REPO: ${{ inputs.kernel_source_repo }}
           KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+          DEFCONFIG_NAME: ${{ inputs.defconfig_name }}
         run: bash scripts/analyze-kernel.sh
 
       - name: 集成 Root

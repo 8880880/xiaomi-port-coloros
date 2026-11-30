@@ -14,6 +14,24 @@ device:
   # 序列号（留空自动读取）
   serial_no: ""
 
+partitions:
+  # 用底包（目标机）替换的分区。
+  # vendor 侧（vendor/odm/*_dlkm）必须用目标机的，否则 HAL 和内核对不上；
+  # 这也是 ColorOS 12.61 GiB 塞不进 corot 9 GiB super 的主要原因（donor 的 odm 单独就有 4.07 GiB）。
+  from_base:
+    - vendor
+    - odm
+    - odm_dlkm
+    - vendor_dlkm
+    - system_dlkm
+  # 不纳入 super 的分区（体积瘦身 / 非必需）
+  exclude:
+    - my_stock
+    - my_bigball
+    - my_engineering
+    - my_region
+    - mcf_ota
+
 root:
   # 是否集成 KernelSU（首版先关闭，直接用底包内核保开机）
   enable: false
@@ -68,7 +86,8 @@ replace:
 
 fix:
   openid: false
-  selinux: true
+  # 系统侧移植：厂商策略要用目标机 vendor 自带的，把 ColorOS 的 sepolicy 换成澎湃的会缺 allow 规则
+  selinux: false
   audio: false
   vibrator: false
   hdr: false

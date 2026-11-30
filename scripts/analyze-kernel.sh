@@ -27,10 +27,21 @@ if [ -n "$KERNEL_SOURCE_REPO" ]; then
       cp kernel_src/.config "$CONFIG_OUT"
       echo "    从 .config 提取成功"
     else
-      DEFCONFIG=$(find kernel_src/arch/arm64/configs/ -name "*defconfig" 2>/dev/null | head -1)
+      # 优先用用户指定的 defconfig，否则退回 gki_defconfig；
+      # 之前的写法取 find 的第一个结果，会命中 aiv8195p1_* 这类无关配置，导致 erofs 能力被误判
+      DEFCONFIG=""
+      for cand in "${DEFCONFIG_NAME:-}" gki_defconfig; do
+        [ -z "$cand" ] && continue
+        found=$(find kernel_src/arch/arm64/configs/ -maxdepth 1 -name "$cand" 2>/dev/null | head -1)
+        if [ -n "$found" ]; then
+          DEFCONFIG="$found"
+          break
+        fi
+      done
+      [ -z "$DEFCONFIG" ] && DEFCONFIG=$(find kernel_src/arch/arm64/configs/ -maxdepth 1 -name "*gki*defconfig" 2>/dev/null | head -1)
       if [ -n "$DEFCONFIG" ]; then
         cp "$DEFCONFIG" "$CONFIG_OUT"
-        echo "    从 defconfig 提取（可能不完整）"
+        echo "    使用 defconfig: $(basename "$DEFCONFIG")（可能不完整）"
       fi
     fi
   fi

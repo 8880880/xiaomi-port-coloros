@@ -67,7 +67,7 @@ unpack_rom() {
       echo "    ✓ $part"
     else
       rm -rf "$part"
-      echo "    ✗ $part（保留原镜像，打包时原样带入）"
+      echo "    ✗ ${part}（保留原镜像，打包时原样带入）"
     fi
   done
 

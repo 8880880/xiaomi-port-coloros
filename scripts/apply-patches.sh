@@ -10,10 +10,14 @@ find coloros/ -name "vbmeta*" -delete 2>/dev/null || true
 
 if [ "${PATCH_OPENID:-true}" = "true" ]; then
   SERIAL="${SERIAL_NO:-}"
-  [ -z "$SERIAL" ] && SERIAL=$(grep -m1 'ro.serialno=' base/system/build.prop 2>/dev/null | cut -d= -f2)
-  [ -n "$SERIAL" ] && for prop in vendor.gsm.serial gsm.serial; do
-    grep -q "^${prop}=" coloros/vendor/build.prop 2>/dev/null || echo "${prop}=${SERIAL}" >> coloros/vendor/build.prop
-  done
+  if [ -z "$SERIAL" ]; then
+    SERIAL=$(grep -m1 'ro.serialno=' base/system/build.prop 2>/dev/null | cut -d= -f2 || true)
+  fi
+  if [ -n "$SERIAL" ]; then
+    for prop in vendor.gsm.serial gsm.serial; do
+      grep -q "^${prop}=" coloros/vendor/build.prop 2>/dev/null || echo "${prop}=${SERIAL}" >> coloros/vendor/build.prop
+    done
+  fi
 fi
 
 if [ -n "${PUNCH_HOLE_POSITION:-}" ]; then
