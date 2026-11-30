@@ -23,6 +23,10 @@ on:
         description: '设备树仓库地址'
         required: true
 
+# 上传 Release 需要写权限，默认 GITHUB_TOKEN 只有 read（上一轮 403 就是这个原因）
+permissions:
+  contents: write
+
 jobs:
   port:
     runs-on: ubuntu-22.04
