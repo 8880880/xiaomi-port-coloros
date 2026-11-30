@@ -16,6 +16,21 @@ ANDROID_VER="${ANDROID_VER:-17}"
 ANDROID_TAG="A${ANDROID_VER}"
 DATE_TAG=$(date +%y%m%d)
 
+build_one() {
+  local name="$1"
+  local args=(-b 4096 -T 1230768000 --mount-point="/$name")
+  [ "$KERNEL_HAS_EROFS_LZ4" = "true" ] && args+=(-zlz4)
+  # --all-root 让镜像内文件属主统一为 root（非 root 解包时属主会变成 runner）
+  if mkfs.erofs --all-root "${args[@]}" "$name.img" "$name" 2>/tmp/mkfs.err; then
+    return 0
+  fi
+  if mkfs.erofs "${args[@]}" "$name.img" "$name" 2>>/tmp/mkfs.err; then
+    echo "    ! erofs-utils 不支持 --all-root，已回退（属主可能非 root）"
+    return 0
+  fi
+  return 1
+}
+
 pack_partitions() {
   cd coloros
   for dir in */; do
@@ -24,17 +39,19 @@ pack_partitions() {
     [ -d "$name" ] || continue
     [ -f "$name.img" ] && continue
     echo ">>> 打包 $name"
-    if [ "$KERNEL_HAS_EROFS" = "true" ]; then
-      EROFS_ARGS=(-b 4096 -T 1230768000 --all-root --mount-point="/$name")
-      [ "$KERNEL_HAS_EROFS_LZ4" = "true" ] && EROFS_ARGS+=(-zlz4)
-      if mkfs.erofs "${EROFS_ARGS[@]}" "$name.img" "$name"; then
-        ls -lh "$name.img"
-        continue
-      fi
-      echo "    erofs 失败，回退 ext4"
+    if [ "$KERNEL_HAS_EROFS" = "true" ] && build_one "$name"; then
+      ls -lh "$name.img"
+      continue
     fi
-    SIZE_MB=$(($(du -sk "$name" | cut -f1) / 1024 + 100))
-    make_ext4fs -s -l "${SIZE_MB}M" -a "/$name" "$name.img" "$name"
+    echo "    erofs 打包失败，回退 ext4"
+    tail -3 /tmp/mkfs.err 2>/dev/null || true
+    if command -v make_ext4fs >/dev/null 2>&1; then
+      SIZE_MB=$(($(du -sk "$name" | cut -f1) / 1024 + 100))
+      make_ext4fs -s -l "${SIZE_MB}M" -a "/$name" "$name.img" "$name"
+    else
+      echo "    ! 没有可用的打包工具，跳过 $name"
+      return 1
+    fi
   done
   cd ..
 }

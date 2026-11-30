@@ -3,9 +3,12 @@ set -e
 cd work
 
 echo ">>> 删除 AVB"
-find coloros/ -name "fstab*" -type f | while read -r f; do
-  sed -i -E -e 's/,avb_keys=[^ ]*//g' -e 's/,avb=[^ ]*//g' -e 's/,verify[^ ]*//g' "$f"
-done
+# 用进程替换而不是管道：管道里 sed 失败时 set -e 会直接把脚本带走（上次就是死在这）
+while IFS= read -r -d '' f; do
+  if ! sed -i -E -e 's/,avb_keys=[^ ]*//g' -e 's/,avb=[^ ]*//g' -e 's/,verify[^ ]*//g' "$f" 2>/tmp/sed.err; then
+    echo "    ! 跳过 $f: $(head -1 /tmp/sed.err 2>/dev/null)"
+  fi
+done < <(find coloros/ -name "fstab*" -type f -print0 2>/dev/null)
 find coloros/ -name "vbmeta*" -delete 2>/dev/null || true
 
 if [ "${PATCH_OPENID:-true}" = "true" ]; then
