@@ -112,7 +112,9 @@ jobs:
             exit 1
           fi
           ./autogen.sh
-          ./configure --prefix=/usr/local --enable-lz4 --enable-lzma
+          # 只启用 lz4：-zlz4 是唯一用到的压缩算法。
+          # --enable-lzma 在 Ubuntu 22.04 会失败（liblzma 5.2.5 没有 lzma_microlzma_encoder，5.4 才有）
+          ./configure --prefix=/usr/local --enable-lz4
           make -j"$(nproc)"
           sudo make install
           sudo ldconfig
@@ -142,7 +144,7 @@ jobs:
             echo "路径: $(command -v mkfs.erofs)"
             echo "commit: $(git -C /tmp/erofs-utils rev-parse HEAD 2>/dev/null)"
             echo "tag: v1.9.4"
-            echo "configure: --prefix=/usr/local --enable-lz4 --enable-lzma"
+            echo "configure: --prefix=/usr/local --enable-lz4"
             echo ""
             echo "--- liblp (lpmake/lpdump/lpunpack) ---"
             echo "来源: ravindu644/android-lptools-static-x86_64"
