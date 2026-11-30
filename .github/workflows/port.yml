@@ -98,13 +98,15 @@ jobs:
         run: |
           set -e
           EROFS_TAG="v1.9.4"
-          EROFS_COMMIT="20ca6747ae03043895a3120c1ea3c863a573213a"
+          # v1.9.4 是 annotated tag，20ca674... 是 tag 对象；它指向的 commit 是：
+          EROFS_TAG_OBJECT="20ca6747ae03043895a3120c1ea3c863a573213a"
+          EROFS_COMMIT="f36cadb5c563995ab3aa8572a60ed6b721b9557d"
           cd /tmp
           rm -rf erofs-utils
           git clone --depth 1 --branch "$EROFS_TAG" https://github.com/erofs/erofs-utils.git
           cd erofs-utils
           ACTUAL=$(git rev-parse HEAD)
-          echo "erofs-utils tag=$EROFS_TAG commit=$ACTUAL"
+          echo "erofs-utils tag=$EROFS_TAG tag_object=$EROFS_TAG_OBJECT commit=$ACTUAL"
           if [ "$ACTUAL" != "$EROFS_COMMIT" ]; then
             echo "!! commit 与锁定值不符：期望 $EROFS_COMMIT，实际 $ACTUAL"
             exit 1
@@ -162,6 +164,16 @@ jobs:
           fsck.erofs --help 2>&1 | grep -iE 'extract|preserve' | head -5
           lpunpack --help 2>&1 | head -3
           df -h /
+
+          # 提前确认 sudo -E 能把配置变量带进 root 环境（后面所有改树的步骤都依赖它）
+          echo "=== sudo -E 环境透传检查 ==="
+          probe=$(sudo -E bash -c 'echo "${CFG_DEVICE_MODEL:-}"')
+          echo "CFG_DEVICE_MODEL via sudo -E = ${probe:-<空>}"
+          if [ "$probe" != "${CFG_DEVICE_MODEL:-}" ] || [ -z "$probe" ]; then
+            echo "!! sudo -E 没有传递 CFG_* 环境变量，后续 root 步骤会拿不到配置"
+            exit 1
+          fi
+          echo "OK: 配置可透传到 root 环境"
 
       - name: 下载固件
         run: bash scripts/download.sh "${{ inputs.base_rom_url }}" "${{ inputs.coloros_url }}"
