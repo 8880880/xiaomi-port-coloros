@@ -88,12 +88,15 @@ build_super() {
     exit 1
   fi
 
+  # super 头部元数据占 4MB，group 可用空间必须扣掉，否则 lpmake 报 not enough space
+  GROUP_SIZE=$((SUPER_SIZE - 4194304))
+
   LPM_ARGS=(
     --device-size="$SUPER_SIZE"
     --metadata-size=65536
     --metadata-slots=2
     --block-size=4096
-    --group=main:"$SUPER_SIZE"
+    --group=main:"$GROUP_SIZE"
     --output="$OUT/${DEVICE}-${SYSTEM_NAME}-${ANDROID_TAG}-${DATE_TAG}-super.img"
   )
   for item in "${PARTITIONS[@]}"; do
