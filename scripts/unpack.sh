@@ -9,7 +9,11 @@ report() {
 extract_tree() {
   local img="$1" part="$2" mnt=".mnt_${part}"
   rm -rf "$part"
-  if fsck.erofs --extract="$part" "$img" >/dev/null 2>&1; then
+  # --xattrs 必须显式给：fsck.erofs 只有在 check_decomp && dump_xattrs 同时为真时
+  # 才会调用 erofs_sys_lsetxattr 写回扩展属性；--extract 只置 check_decomp，
+  # dump_xattrs 默认 false（erofs-utils 1.9.4 fsck/main.c:182,481,1086）。
+  # 缺这个参数时，即使 root 解包也拿不到 security.selinux，产物是无标签文件树。
+  if fsck.erofs --xattrs --extract="$part" "$img" >/dev/null 2>&1; then
     return 0
   fi
   rm -rf "$part"

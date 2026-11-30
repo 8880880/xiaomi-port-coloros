@@ -1,0 +1,258 @@
+name: SELinux Precheck
+
+# 独立的 SELinux 标签导出预检。不参与、不修改 port.yml 的构建流程。
+# 用同一份 donor system.img 做 A/B/C 三组对照：
+#   A = fsck.erofs --extract          （复现旧缺陷，预期无标签）
+#   B = fsck.erofs --xattrs --extract （待验证的修复，预期有标签）
+#   C = B 重新打包成 EROFS 后再 --xattrs 回读（预期与 B 一致）
+on:
+  workflow_dispatch:
+    inputs:
+      donor_url:
+        description: 'donor OTA 直链（与正式构建同一输入）'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  precheck:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 清理磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/share/chromium || true
+          mkdir -p out
+          df -h /
+
+      - name: 安装依赖并编译 erofs-utils 1.9.4
+        run: |
+          set -e
+          sudo apt update
+          sudo apt install -y python3 unzip curl attr acl file \
+            build-essential autoconf automake libtool pkg-config gettext \
+            liblz4-dev liblzma-dev libselinux1-dev uuid-dev zlib1g-dev libfuse-dev
+          cd /tmp
+          git clone --depth 1 --branch v1.9.4 https://github.com/erofs/erofs-utils.git
+          cd erofs-utils
+          test "$(git rev-parse HEAD)" = "f36cadb5c563995ab3aa8572a60ed6b721b9557d"
+          ./autogen.sh >/dev/null
+          ./configure --prefix=/usr/local --enable-lz4 >/dev/null
+          make -j"$(nproc)" >/dev/null
+          sudo make install >/dev/null
+          sudo ldconfig
+          mkfs.erofs -V | head -1
+
+      - name: 记录工具链（含 gcc / lpdump 哈希）
+        run: |
+          set -e
+          for bin in lpunpack lpmake lpdump; do
+            curl -fsL "https://raw.githubusercontent.com/ravindu644/android-lptools-static-x86_64/main/${bin}" -o "/tmp/${bin}"
+            sudo install -m 755 "/tmp/${bin}" "/usr/local/bin/${bin}"
+          done
+          {
+            echo "=== 运行环境 ==="
+            echo "时间(UTC): $(date -u +%FT%TZ)"
+            echo "distro: $(grep PRETTY_NAME /etc/os-release | cut -d= -f2- | tr -d '\"')"
+            echo "kernel: $(uname -srm)"
+            echo "cpu: $(nproc) 核"
+            echo "mem: $(free -h | awk '/^Mem:/{print $2}')"
+            echo "disk: $(df -h / | awk 'NR==2{print $2}')"
+            echo
+            echo "=== 工具版本 / 哈希 ==="
+            echo "erofs-utils: $(mkfs.erofs -V 2>&1 | head -1)"
+            echo "erofs commit: $(git -C /tmp/erofs-utils rev-parse HEAD)"
+            echo "erofs 路径: $(command -v mkfs.erofs)"
+            echo "gcc: $(gcc --version | head -1)"
+            echo "make: $(make --version | head -1)"
+            echo "python3: $(python3 --version)"
+            for b in lpmake lpdump lpunpack; do
+              echo "$b: sha256=$(sha256sum "$(command -v $b)" | cut -d' ' -f1) source=ravindu644/android-lptools-static-x86_64 version=未自报"
+            done
+            echo "lpdump 首行: $(lpdump --help 2>&1 | head -1)"
+            echo "getfattr: $(getfattr --version 2>&1 | head -1)"
+          } | tee out/toolchain.txt
+
+      - name: 下载 donor OTA 并计算 SHA-256
+        env:
+          DONOR_URL: ${{ inputs.donor_url }}
+        run: |
+          set -e
+          curl -fL --retry 3 --retry-delay 5 -A "Mozilla/5.0" "$DONOR_URL" -o /tmp/donor.zip
+          stat -c 'bytes=%s' /tmp/donor.zip | tee out/donor_size.txt
+          sha256sum /tmp/donor.zip | tee out/donor_ota.sha256
+          df -h / | tail -1
+
+      - name: 提取 payload 中的 system.img
+        run: |
+          set -e
+          cd /tmp
+          unzip -o -q donor.zip payload.bin 2>/dev/null || unzip -o -q donor.zip
+          curl -fsL "https://github.com/ssut/payload-dumper-go/releases/download/2.1.0/payload-dumper-go_2.1.0_linux_amd64.tar.gz" -o pdg.tgz
+          tar -xzf pdg.tgz payload-dumper-go
+          sudo install -m 755 payload-dumper-go /usr/local/bin/
+          payload-dumper-go -p system -o /tmp payload.bin >/dev/null
+          ls -l /tmp/system.img
+          sha256sum /tmp/system.img | tee "$GITHUB_WORKSPACE/out/system_img.sha256"
+          rm -f /tmp/donor.zip /tmp/payload.bin
+          df -h / | tail -1
+
+      - name: 镜像层面的 xattr 存在性（不依赖解包）
+        run: |
+          set -uo pipefail
+          IMG=/tmp/system.img
+          {
+            echo "=== 镜像内 inode 的 xattr 大小（dump.erofs 元数据，可证明镜像本身带不带标签）==="
+            for p in /system/bin/init /system/bin/toybox /system/bin/sh /system/bin/linker64 /system/framework/framework.jar /system/build.prop /init; do
+              sz=$(dump.erofs --path="$p" "$IMG" 2>/dev/null | grep -m1 'Xattr size' | awk '{print $2}')
+              printf "  %-40s Xattr size = %s\n" "$p" "${sz:-<读取失败>}"
+            done
+          } | tee out/xattr_presence.txt
+
+      - name: 对照 A —— 不带 --xattrs（复现旧缺陷）
+        run: |
+          set -uo pipefail
+          IMG=/tmp/system.img
+          sudo rm -rf /tmp/A && sudo mkdir -p /tmp/A
+          sudo fsck.erofs --extract=/tmp/A "$IMG" > /tmp/A.log 2>&1
+          rc=$?
+          {
+            echo "=== A 组：fsck.erofs --extract（无 --xattrs）==="
+            echo "退出码: $rc"
+            for f in system/bin/init system/bin/toybox system/bin/sh; do
+              v=$(sudo getfattr -h -n security.selinux --only-values "/tmp/A/$f" 2>/dev/null || true)
+              printf "  %-28s %s\n" "$f" "${v:-<无标签>}"
+            done
+            echo "--- lsetxattr 相关报错 ---"
+            grep -iE "setxattr|operation not permitted" /tmp/A.log | head -5 || echo "  （无）"
+          } | tee out/test_A.txt
+          sudo rm -rf /tmp/A
+
+      - name: 实验 B —— 带 --xattrs（待验证的修复）
+        run: |
+          set -uo pipefail
+          IMG=/tmp/system.img
+          sudo rm -rf /tmp/B && sudo mkdir -p /tmp/B
+          sudo fsck.erofs --xattrs --extract=/tmp/B "$IMG" > /tmp/B.log 2>&1
+          rc=$?
+          {
+            echo "=== B 组：fsck.erofs --xattrs --extract ==="
+            echo "退出码: $rc"
+            echo "--- 关键文件标签 ---"
+            for f in system/bin/init system/bin/toybox system/bin/sh system/bin/linker64 system/framework/framework.jar system/build.prop init; do
+              v=$(sudo getfattr -h -n security.selinux --only-values "/tmp/B/$f" 2>/dev/null || true)
+              printf "  %-40s %s\n" "/$f" "${v:-<无标签>}"
+            done
+            echo
+            echo "--- 全树标签覆盖率 ---"
+            total=$(sudo find /tmp/B -mindepth 1 | wc -l)
+            labeled=$(sudo find /tmp/B -mindepth 1 -exec getfattr -h -n security.selinux --only-values {} \; 2>/dev/null | grep -c "u:object_r:" || true)
+            echo "  带标签 $labeled / 总条目 $total"
+            echo
+            echo "--- lsetxattr 报错（预期为空）---"
+            grep -iE "setxattr|operation not permitted|failed to set" /tmp/B.log | head -10 || echo "  （无）"
+          } | tee out/test_B.txt
+
+      - name: 标签与 file_contexts 对照
+        run: |
+          cat > /tmp/ctxcheck.py <<'PY'
+          import re, subprocess
+
+          rules = []
+          with open('/tmp/B/system/etc/selinux/plat_file_contexts') as f:
+              for line in f:
+                  line = line.strip()
+                  if not line or line.startswith('#'):
+                      continue
+                  parts = line.split()
+                  if len(parts) < 2:
+                      continue
+                  try:
+                      rules.append((re.compile(parts[0]), parts[-1]))
+                  except re.error:
+                      pass
+
+          print("解析 plat_file_contexts: %d 条规则" % len(rules))
+          print("")
+          print("%-40s%-34s%-34s%s" % ("路径", "实际标签", "file_contexts 预期", "一致"))
+          for p in ['/system/bin/init', '/system/bin/toybox', '/system/bin/sh',
+                    '/system/bin/linker64', '/system/framework/framework.jar',
+                    '/system/build.prop']:
+              exp = '<无匹配>'
+              for rx, ctx in rules:
+                  if rx.fullmatch(p):
+                      exp = ctx
+              r = subprocess.run(['getfattr', '-h', '-n', 'security.selinux',
+                                  '--only-values', '/tmp/B' + p],
+                                 capture_output=True, text=True)
+              a = r.stdout.strip() or '<无>'
+              print("%-40s%-34s%-34s%s" % (p, a, exp, '是' if a == exp else '否'))
+          PY
+          sudo python3 /tmp/ctxcheck.py | tee out/file_contexts_check.txt
+
+      - name: 重新打包为临时 EROFS 并回读验证
+        run: |
+          set -uo pipefail
+          sudo rm -f /tmp/C.erofs
+          sudo mkfs.erofs -zlz4 --all-root -T 1230768000 --mount-point=/system /tmp/C.erofs /tmp/B > /tmp/mkfs_C.log 2>&1
+          echo "mkfs 退出码: $?"
+          tail -3 /tmp/mkfs_C.log
+          stat -c '临时 EROFS 大小: %s 字节' /tmp/C.erofs | tee out/temp_erofs_size.txt
+          sha256sum /tmp/C.erofs | tee out/temp_erofs.sha256
+          sudo rm -rf /tmp/C && sudo mkdir -p /tmp/C
+          sudo fsck.erofs --xattrs --extract=/tmp/C /tmp/C.erofs > /tmp/C.log 2>&1
+          echo "回读退出码: $?"
+          {
+            echo "=== C 组：重新打包后回读 ==="
+            echo "--- B（源树） vs C（回读）标签对比 ---"
+            same=0; diffn=0
+            for f in system/bin/init system/bin/toybox system/bin/sh system/bin/linker64 system/framework/framework.jar system/build.prop; do
+              b=$(sudo getfattr -h -n security.selinux --only-values "/tmp/B/$f" 2>/dev/null || true)
+              c=$(sudo getfattr -h -n security.selinux --only-values "/tmp/C/$f" 2>/dev/null || true)
+              if [ "$b" = "$c" ] && [ -n "$b" ]; then same=$((same+1)); flag="一致"; else diffn=$((diffn+1)); flag="不一致"; fi
+              printf "  %-40s B=%-30s C=%-30s %s\n" "/$f" "${b:-<无>}" "${c:-<无>}" "$flag"
+            done
+            echo "  一致 $same 项，不一致 $diffn 项"
+            echo
+            echo "--- C 全树覆盖率 ---"
+            total=$(sudo find /tmp/C -mindepth 1 | wc -l)
+            labeled=$(sudo find /tmp/C -mindepth 1 -exec getfattr -h -n security.selinux --only-values {} \; 2>/dev/null | grep -c "u:object_r:" || true)
+            echo "  带标签 $labeled / 总条目 $total"
+          } | tee out/test_C.txt
+
+      - name: 汇总
+        run: |
+          {
+            echo "# SELinux 预检汇总"
+            echo
+            echo "## 工具链"
+            cat out/toolchain.txt
+            echo
+            echo "## 镜像 xattr 存在性"
+            cat out/xattr_presence.txt
+            echo
+            echo "## A 组（无 --xattrs）"
+            cat out/test_A.txt
+            echo
+            echo "## B 组（有 --xattrs）"
+            cat out/test_B.txt
+            echo
+            echo "## file_contexts 对照"
+            cat out/file_contexts_check.txt
+            echo
+            echo "## C 组（重打包回读）"
+            cat out/test_C.txt
+          } > out/SUMMARY.md
+          cat out/SUMMARY.md
+
+      - name: 上传预检证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selinux-precheck
+          path: out/
+          retention-days: 90

@@ -165,7 +165,7 @@ SYS_IMG="$TMP/unpack/system.img"
 if [ -f "$SYS_IMG" ]; then
   BIN_DIR="$TMP/bin"
   mkdir -p "$BIN_DIR"
-  if fsck.erofs --path=/system/bin --extract="$BIN_DIR" "$SYS_IMG" >>"$REPORT" 2>&1; then
+  if fsck.erofs --xattrs --path=/system/bin --extract="$BIN_DIR" "$SYS_IMG" >>"$REPORT" 2>&1; then
     BIN_COUNT=$(ls -A "$BIN_DIR" 2>/dev/null | wc -l)
     log "  /system/bin 条目数: $BIN_COUNT（期望 $EXPECT_BIN_COUNT）"
     if [ "$BIN_COUNT" -eq "$EXPECT_BIN_COUNT" ]; then
