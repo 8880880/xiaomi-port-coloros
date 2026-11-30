@@ -62,10 +62,22 @@ jobs:
       - name: 安装依赖
         run: |
           sudo apt update
+          # 关键：Ubuntu 22.04 仓库里的 erofs-utils 是 1.4，解包会把 /system/bin 整个丢掉
+          # （实测：donor 原始 432 条 → 1.4 解包后 0 条）。所以这里刻意不装 erofs-utils，
+          # 改由下一步源码编译 v1.9.4。
           sudo apt install -y python3 python3-pip unzip zip aria2 p7zip-full \
-            android-sdk-libsparse-utils erofs-utils simg2img img2simg \
-            brotli lz4 xz-utils u-boot-tools
+            android-sdk-libsparse-utils simg2img img2simg \
+            brotli lz4 xz-utils u-boot-tools \
+            build-essential autoconf automake libtool pkg-config gettext \
+            liblz4-dev liblzma-dev libselinux1-dev uuid-dev zlib1g-dev libfuse-dev \
+            attr acl
           pip3 install protobuf pyyaml
+
+          # 后面多个步骤要以 root 跑（fsck.erofs 只有 root 才能还原 security.selinux），
+          # 需要 sudo -E 把 CFG_* 环境变量带进去。
+          echo "runner ALL=(ALL) NOPASSWD: SETENV: ALL" | sudo tee /etc/sudoers.d/99-setenv >/dev/null
+          sudo chmod 440 /etc/sudoers.d/99-setenv
+          sudo visudo -c -f /etc/sudoers.d/99-setenv
 
           curl -fL "https://github.com/ssut/payload-dumper-go/releases/download/2.1.0/payload-dumper-go_2.1.0_linux_amd64.tar.gz" -o /tmp/pdg.tar.gz
           tar -xzf /tmp/pdg.tar.gz -C /tmp payload-dumper-go
@@ -82,13 +94,73 @@ jobs:
             && sudo install -m 755 /tmp/oplus-updater /usr/local/bin/oplus-updater ) || echo "oplus-updater 构建失败，跳过（不影响直链下载）"
           rm -rf /tmp/pdg.tar.gz /tmp/payload-dumper-go /tmp/OplusUpdater /tmp/oplus-updater
 
-      - name: 工具能力检查
+      - name: 源码编译 erofs-utils v1.9.4
+        run: |
+          set -e
+          EROFS_TAG="v1.9.4"
+          EROFS_COMMIT="20ca6747ae03043895a3120c1ea3c863a573213a"
+          cd /tmp
+          rm -rf erofs-utils
+          git clone --depth 1 --branch "$EROFS_TAG" https://github.com/erofs/erofs-utils.git
+          cd erofs-utils
+          ACTUAL=$(git rev-parse HEAD)
+          echo "erofs-utils tag=$EROFS_TAG commit=$ACTUAL"
+          if [ "$ACTUAL" != "$EROFS_COMMIT" ]; then
+            echo "!! commit 与锁定值不符：期望 $EROFS_COMMIT，实际 $ACTUAL"
+            exit 1
+          fi
+          ./autogen.sh
+          ./configure --prefix=/usr/local --enable-lz4 --enable-lzma
+          make -j"$(nproc)"
+          sudo make install
+          sudo ldconfig
+          echo "--- 安装结果 ---"
+          command -v mkfs.erofs
+          command -v fsck.erofs
+          mkfs.erofs -V 2>&1 | head -2
+          # 必须真的是 1.9.4，否则后面的自检没有意义
+          mkfs.erofs -V 2>&1 | grep -q "1\.9\.4" || { echo "!! mkfs.erofs 版本不是 1.9.4"; exit 1; }
+          case "$(command -v mkfs.erofs)" in
+            /usr/local/bin/*) echo "OK: 使用源码编译版本" ;;
+            *) echo "!! mkfs.erofs 不是 /usr/local/bin 下的新版本"; exit 1 ;;
+          esac
+
+      - name: 记录工具链版本
         run: |
           set +e
-          echo "=== erofs-utils ==="; mkfs.erofs -V 2>&1 | head -2
-          fsck.erofs --help 2>&1 | grep -iE 'extract|overwrite' | head -5
-          echo "=== payload-dumper-go ==="; payload-dumper-go --version 2>&1 | head -2
-          echo "=== lpmake ==="; lpmake --help 2>&1 | head -3
+          mkdir -p work/output
+          {
+            echo "=== 构建工具链 ==="
+            echo "时间(UTC): $(date -u +%FT%TZ)"
+            echo "runner:    ${{ runner.os }} $(uname -r)"
+            echo "distro:    $(grep PRETTY_NAME /etc/os-release | cut -d= -f2- | tr -d '\"')"
+            echo ""
+            echo "--- erofs-utils ---"
+            echo "版本: $(mkfs.erofs -V 2>&1 | head -1)"
+            echo "路径: $(command -v mkfs.erofs)"
+            echo "commit: $(git -C /tmp/erofs-utils rev-parse HEAD 2>/dev/null)"
+            echo "tag: v1.9.4"
+            echo "configure: --prefix=/usr/local --enable-lz4 --enable-lzma"
+            echo ""
+            echo "--- liblp (lpmake/lpdump/lpunpack) ---"
+            echo "来源: ravindu644/android-lptools-static-x86_64"
+            echo "sha256: $(sha256sum "$(command -v lpmake)" | cut -d' ' -f1)"
+            lpmake --help 2>&1 | head -2
+            echo ""
+            echo "--- payload-dumper-go ---"
+            echo "版本: $(payload-dumper-go --version 2>&1 | head -1)"
+            echo ""
+            echo "--- 构建依赖 ---"
+            dpkg -l 2>/dev/null | grep -E "^ii  (liblz4-dev|liblzma-dev|libselinux1-dev|uuid-dev|zlib1g-dev|automake|autoconf|libtool) " | awk '{printf "%-20s %s\n", $2, $3}'
+            echo ""
+            echo "--- 关键命令 ---"
+            echo "解包: sudo fsck.erofs --extract=<dir> <img>   # root 才能还原 security.selinux"
+            echo "打包: mkfs.erofs -zlz4 --all-root -T 1230768000 --mount-point=/<part> <out> <dir>"
+            echo "组装: lpmake --device-size=<N> --metadata-size=65536 --metadata-slots=2 --block-size=4096 ..."
+          } | tee work/output/toolchain.txt
+          echo "=== 能力检查 ==="
+          fsck.erofs --help 2>&1 | grep -iE 'extract|preserve' | head -5
+          lpunpack --help 2>&1 | head -3
           df -h /
 
       - name: 下载固件
@@ -96,9 +168,57 @@ jobs:
 
       - name: 解包
         run: |
-          bash scripts/unpack.sh
-          rm -rf work/download
+          # 必须 root：fsck.erofs 解包时只有 superuser 才能把 security.selinux 写回文件
+          # （非 root 会 EPERM 静默跳过，产物就是一堆无标签文件，刷进去必然起不来）
+          sudo -E bash scripts/unpack.sh
+          sudo rm -rf work/download
           df -h
+
+      - name: 解包后门禁（拦住 erofs 解包丢文件）
+        run: |
+          set -uo pipefail
+          fail=0
+          echo "=== 解包结果检查 ==="
+          for part in coloros base; do
+            d="work/$part"
+            if [ ! -d "$d" ]; then echo "!! $d 不存在"; fail=1; continue; fi
+            echo "--- $part ---"
+            for sub in system/bin system/framework system/etc; do
+              if [ -d "$d/$sub" ]; then
+                n=$(ls -A "$d/$sub" | wc -l)
+                printf "  %-22s %6s 条\n" "$sub" "$n"
+                [ "$n" -gt 0 ] || { echo "    ! 空目录，解包丢文件"; fail=1; }
+              fi
+            done
+          done
+
+          if [ -d work/coloros/system/bin ]; then
+            n=$(ls -A work/coloros/system/bin | wc -l)
+            echo "coloros/system/bin = $n 条（donor 基线 432）"
+            [ "$n" -eq 432 ] || { echo "!! 期望 432 条，实际 $n 条"; fail=1; }
+            for f in init toybox linker64; do
+              if [ -e "work/coloros/system/bin/$f" ] || [ -L "work/coloros/system/bin/$f" ]; then
+                echo "  OK $f"
+              else
+                echo "  !! 缺 $f"; fail=1
+              fi
+            done
+          fi
+
+          # SELinux 标签抽样：root 解包应当把 security.selinux 还原回来
+          if [ -f work/coloros/system/bin/init ]; then
+            lbl=$(getfattr -n security.selinux --only-values work/coloros/system/bin/init 2>/dev/null || true)
+            echo "system/bin/init 标签: ${lbl:-<无>}"
+            [ -n "$lbl" ] || { echo "!! 解包没有还原 SELinux 标签"; fail=1; }
+          fi
+
+          # 记录合并前 system_dlkm 的指纹，用于合并后比对来源
+          if [ -d work/coloros/system_dlkm ]; then
+            ( cd work/coloros/system_dlkm && find . -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum ) > work/pre_merge_system_dlkm.sha
+            echo "合并前 system_dlkm 指纹: $(cat work/pre_merge_system_dlkm.sha)"
+          fi
+
+          exit "$fail"
 
       - name: 分析内核配置
         env:
@@ -129,7 +249,58 @@ jobs:
         run: bash scripts/build-kernel.sh
 
       - name: 合并分区
-        run: bash scripts/merge-partitions.sh
+        run: |
+          set -o pipefail
+          sudo -E bash scripts/merge-partitions.sh 2>&1 | tee work/merge.log
+          # 修复后的 split_list 必须让 5 个 from_base 分区全部命中
+          hits=$(grep -c "用底包替换" work/merge.log || true)
+          echo "命中底包替换: $hits 个（期望 5）"
+          [ "$hits" -eq 5 ] || { echo "!! split_list 仍丢项"; exit 1; }
+
+      - name: 合并结果验证（system_dlkm 来源 / mcf_ota 排除）
+        run: |
+          set -uo pipefail
+          fail=0
+          echo "=== system_dlkm 来源 ==="
+          manifests() { ( cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 ); }
+          if [ -d work/coloros/system_dlkm ] && [ -d work/base/system_dlkm ]; then
+            cur=$(manifests work/coloros/system_dlkm)
+            base=$(manifests work/base/system_dlkm)
+            pre=$(cat work/pre_merge_system_dlkm.sha 2>/dev/null | cut -d' ' -f1)
+            echo "  现在  : $cur"
+            echo "  底包  : $base"
+            echo "  合并前: $pre"
+            [ "$cur" = "$base" ] && echo "  OK 与底包逐字节一致（已被底包替换）" || { echo "  !! 与底包不一致，替换没生效"; fail=1; }
+            [ "$cur" != "$pre" ] && echo "  OK 与合并前不同（确实发生了替换）" || { echo "  !! 与合并前相同，说明没替换"; fail=1; }
+          else
+            echo "  !! system_dlkm 目录缺失"; fail=1
+          fi
+
+          echo "=== vendor / odm 来源 ==="
+          for p in vendor odm; do
+            if cmp -s "work/coloros/$p/etc/build.prop" "work/base/$p/etc/build.prop" 2>/dev/null; then
+              echo "  OK $p 的 build.prop 来自底包"
+            elif [ -f "work/coloros/$p/etc/build.prop" ]; then
+              echo "  !! $p 的 build.prop 与底包不同"
+              fail=1
+            else
+              echo "  - $p 无 build.prop，跳过"
+            fi
+          done
+
+          echo "=== mcf_ota 排除 ==="
+          if [ -e work/coloros/mcf_ota ] || [ -e work/coloros/mcf_ota.img ]; then
+            echo "  !! mcf_ota 仍在待打包目录里"; fail=1
+          else
+            echo "  OK mcf_ota 已剔除"
+          fi
+          for p in my_stock my_bigball my_engineering my_region; do
+            [ -e "work/coloros/$p" ] && { echo "  !! $p 未被排除"; fail=1; }
+          done
+
+          echo "=== 待打包分区 ==="
+          du -sm work/coloros/*/ 2>/dev/null | sort -rn | head -20
+          exit "$fail"
 
       - name: 精简 APP
         env:
@@ -144,7 +315,7 @@ jobs:
           DEBLOAT_VIDEO: ${{ env.CFG_DEBLOAT_VIDEO }}
           DEBLOAT_FEEDBACK: ${{ env.CFG_DEBLOAT_FEEDBACK }}
           DEBLOAT_OTA: ${{ env.CFG_DEBLOAT_OTA }}
-        run: bash scripts/debloat.sh
+        run: sudo -E bash scripts/debloat.sh
 
       - name: 替换默认应用
         env:
@@ -154,7 +325,7 @@ jobs:
           REPLACE_GALLERY_URL: ${{ env.CFG_REPLACE_GALLERY_URL }}
           REPLACE_FILE_MANAGER: ${{ env.CFG_REPLACE_FILE_MANAGER_ENABLE }}
           REPLACE_FILE_MANAGER_URL: ${{ env.CFG_REPLACE_FILE_MANAGER_URL }}
-        run: bash scripts/replace-apps.sh
+        run: sudo -E bash scripts/replace-apps.sh
 
       - name: 系统级修复
         env:
@@ -168,7 +339,7 @@ jobs:
           FIX_COLOR_TEMP: ${{ env.CFG_FIX_COLOR_TEMP }}
           FIX_NFC: ${{ env.CFG_FIX_NFC }}
           FIX_MODEM: ${{ env.CFG_FIX_MODEM }}
-        run: bash scripts/system-fixes.sh
+        run: sudo -E bash scripts/system-fixes.sh
 
       - name: 应用机型补丁
         env:
@@ -179,16 +350,16 @@ jobs:
           REPLACE_SELINUX: ${{ env.CFG_PATCH_REPLACE_SELINUX }}
           PATCH_FIRST_API_LEVEL: ${{ env.CFG_PATCH_FIRST_API_LEVEL }}
           PATCH_OPENID: ${{ env.CFG_PATCH_OPENID }}
-        run: bash scripts/apply-patches.sh
+        run: sudo -E bash scripts/apply-patches.sh
 
       - name: 修复 fstab
-        run: bash scripts/fix-fstab.sh
+        run: sudo -E bash scripts/fix-fstab.sh
 
       - name: 体检（打包前）
         continue-on-error: true
         env:
           SUPER_SIZE: ${{ env.CFG_PACK_SUPER_SIZE }}
-        run: bash scripts/preflight.sh
+        run: sudo -E bash scripts/preflight.sh
 
       - name: 打包
         env:
@@ -196,35 +367,29 @@ jobs:
           SUPER_SIZE: ${{ env.CFG_PACK_SUPER_SIZE }}
           DEVICE_MODEL: ${{ env.CFG_DEVICE_MODEL }}
           SYSTEM_NAME: ${{ env.CFG_DEVICE_SYSTEM_NAME }}
-        run: bash scripts/pack.sh
+        run: sudo -E bash scripts/pack.sh
 
-      - name: 验证镜像
-        id: verify1
-        continue-on-error: true
-        run: bash scripts/verify.sh
+      # 不再保留「验证失败→自动改→重打包→再验证」的链路：
+      # 那样会让最终上传的镜像可能不是被自检过的那个。这里改成单次构建 + 强校验，
+      # 任何一项不过就直接让 job 失败，不上传产物。
+      - name: 强制自检（lpdump / lpunpack / fsck / bin 条目 / 标签 / sha256）
+        run: |
+          sudo -E bash scripts/check-super.sh
+          echo "=== 自检报告 ==="
+          cat work/output/selfcheck-report.txt
 
-      - name: 分析日志并自动修复
-        if: steps.verify1.outcome == 'failure'
-        run: bash scripts/analyze-and-fix.sh
-
-      - name: 重新打包
-        if: steps.verify1.outcome == 'failure' && env.NEED_REPACK == 'true'
-        env:
-          PACK_MODE: ${{ env.CFG_PACK_MODE }}
-          SUPER_SIZE: ${{ env.CFG_PACK_SUPER_SIZE }}
-          DEVICE_MODEL: ${{ env.CFG_DEVICE_MODEL }}
-          SYSTEM_NAME: ${{ env.CFG_DEVICE_SYSTEM_NAME }}
-        run: bash scripts/pack.sh
-
-      - name: 二次验证
-        id: verify2
-        if: steps.verify1.outcome == 'failure' && env.NEED_REPACK == 'true'
-        continue-on-error: true
-        run: bash scripts/verify.sh
-
-      - name: 回滚
-        if: steps.verify2.outcome == 'failure' && env.ROLLBACK_NEEDED == 'true'
-        run: bash scripts/rollback-fix.sh
+      - name: 上传自检报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selfcheck-report
+          path: |
+            work/output/selfcheck-report.txt
+            work/output/lpdump.txt
+            work/output/super-sha256.txt
+            work/output/toolchain.txt
+            work/merge.log
+          retention-days: 30
 
       - name: 上传到 123 网盘
         if: env.CFG_UPLOAD_PAN123 == 'true'
@@ -236,16 +401,20 @@ jobs:
       - name: 拆分大文件以适配 Release 2GB 限制
         if: env.CFG_UPLOAD_RELEASE == 'true'
         run: |
-          cd work/output
-          for f in *.zip *.img; do
-            [ -f "$f" ] || continue
-            size=$(stat -c%s "$f")
-            if [ "$size" -gt 1992294400 ]; then
-              7z a -v1900m -mx0 "${f}.7z" "$f"
-              rm -f "$f"
-            fi
-          done
-          ls -lh
+          # work/output 是 root 建的（打包以 root 跑），这里要 root 才能新建/删除
+          sudo -E bash -c '
+            cd work/output
+            for f in *.zip *.img; do
+              [ -f "$f" ] || continue
+              size=$(stat -c%s "$f")
+              if [ "$size" -gt 1992294400 ]; then
+                7z a -v1900m -mx0 "${f}.7z" "$f"
+                echo "已分卷: $f ($((size/1048576)) MB)"
+                rm -f "$f"
+              fi
+            done
+            ls -lh
+          '
 
       - name: 上传到 Release
         if: env.CFG_UPLOAD_RELEASE == 'true'

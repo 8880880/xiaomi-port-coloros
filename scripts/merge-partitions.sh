@@ -6,7 +6,9 @@ echo ">>> 分区策略"
 
 split_list() {
   local raw="$1"
-  printf '%s' "$raw" | tr ',' '\n' | tr -d ' []"'"'"'' | sed '/^$/d'
+  # 必须带结尾换行：printf '%s' 时最后一项无换行，while read 会因 EOF 返回非零而丢掉该项，
+  # 导致 system_dlkm 未被替换、列表末项被静默忽略。
+  printf '%s\n' "$raw" | tr ',' '\n' | tr -d ' []"'"'"'' | sed '/^$/d'
 }
 
 # ---------- 1. 用底包分区替换 donor 分区 ----------
