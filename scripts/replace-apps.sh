@@ -64,3 +64,5 @@ do_replace "file_manager" "$REPLACE_FILE_MANAGER" "$REPLACE_FILE_MANAGER_URL" \
   "my_product/app/MaterialFiles" "me.zhanghai.android.files"
 
 echo ">>> 替换完成"
+
+exit 0

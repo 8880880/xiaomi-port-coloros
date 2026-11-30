@@ -71,3 +71,5 @@ for d in coloros/*/; do
   printf "    %-16s %6s MB\n" "$n" "$sz"
 done
 echo "    目录合计 ${total} MB（压缩后约为 60%~75%）"
+
+exit 0

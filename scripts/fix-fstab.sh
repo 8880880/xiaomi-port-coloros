@@ -17,3 +17,5 @@ for f in $(find coloros/ -name "fstab*" -type f 2>/dev/null); do
   echo "  [$f]"
   grep -E "^(system|system_ext|product|vendor|odm|my_[a-z]+)" "$f" 2>/dev/null | awk '{print "    "$1}' | sort -u
 done
+
+exit 0

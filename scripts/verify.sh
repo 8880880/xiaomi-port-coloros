@@ -32,3 +32,5 @@ for img in output/*.img; do
     echo "  ✗ $name 挂载失败" | tee -a "$VERIFY_DIR/errors.log"
   fi
 done
+
+exit 0

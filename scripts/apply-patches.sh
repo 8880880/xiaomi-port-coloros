@@ -44,7 +44,12 @@ if [ "${PATCH_FIRST_API_LEVEL:-true}" = "true" ]; then
 fi
 
 if [ -d "../config/patches" ]; then
+  # 注意：目录里只有 .gitkeep 时，glob 不展开，[ -f ] 返回 1，
+  # 在 set -e 下会让整个脚本「无声」退出（就是卡了两轮的那个坑）
+  shopt -s nullglob
   for p in ../config/patches/*.sh; do
-    [ -f "$p" ] && bash "$p"
+    bash "$p" || echo "    ! 补丁失败: $p"
   done
+  shopt -u nullglob
 fi
+exit 0

@@ -66,3 +66,5 @@ if [ "${FIX_MODEM:-false}" = "true" ]; then
     cp "$f" coloros/vendor/lib64/ 2>/dev/null || true
   done
 fi
+
+exit 0
