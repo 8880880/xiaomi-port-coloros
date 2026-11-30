@@ -1,0 +1,43 @@
+# ============================================================================
+# corot 期望 super 布局（基准真相）
+#
+# 目标机：Redmi K60 至尊版 / corot / MediaTek MT6985 / vAB（3 metadata slots）
+# 来源  ：设备 dd 热备 super-stock.img 的 liblp metadata，2026-12-01 实测解析
+#          （SHA-256 1bbf01b7a88fb28d7329955023804fc9fadba01fe12e051125e8e47bead49002，
+#            大小 9,663,676,416 B）
+#
+# 用途  ：scripts/check-super.sh 的「布局一致性硬门禁」对照表。
+#         存在的理由：2026-11-30 那版产物 37 个分区全部无槽位后缀、metadata_slots=2、
+#         还带进 25 个固件分区，自检却判「全部通过」——因为当初的期望值
+#         （分区数 >=8、存在名为 system 的分区）本身就是从 donor 机抄来的，
+#         等于用 donor 的尺子量 donor。这份文件把尺子换成目标机的。
+#
+# 格式  ：<分区名> <起始扇区> <扇区数>
+#         扇区数 0 = 空槽位（corot 当前只用 slot a，_b 全为空，属正常）
+#         以 # 开头的行和空行忽略
+#
+# 维护  ：仅在「底包换版本」或「确认要动布局」时才改，改之前必须先复算
+#         目标机 super 的真实分区表，不要凭记忆手填。
+# ============================================================================
+metadata_version=10.2
+metadata_slots=3
+device_sectors=18874368
+
+mi_ext_a            2048        97848
+mi_ext_b            0           0
+odm_a               100352      523040
+odm_b               0           0
+odm_dlkm_a          624640      680
+odm_dlkm_b          0           0
+product_a           626688      6223232
+product_b           0           0
+system_a            6850560     1719448
+system_b            0           0
+system_dlkm_a       8570880     680
+system_dlkm_b       0           0
+system_ext_a        8572928     1839816
+system_ext_b        0           0
+vendor_a            10414080    4293832
+vendor_b            0           0
+vendor_dlkm_a       14708736    56056
+vendor_dlkm_b        0           0

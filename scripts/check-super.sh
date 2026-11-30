@@ -91,7 +91,10 @@ else
   fail "分区数量异常：$PART_COUNT"
 fi
 
-for required in system system_ext product vendor odm system_dlkm vendor_dlkm; do
+# corot 是 vAB（3 metadata slots），逻辑分区名必须带 _a/_b 槽位后缀。
+# 早期版本这里写的是无后缀的 system/system_ext/...，那是 donor 机（A-only）的形状，
+# 正是它让 2026-11-30 那版「37 个无后缀分区」的产物被判通过。
+for required in system_a system_ext_a product_a vendor_a odm_a system_dlkm_a vendor_dlkm_a; do
   if printf '%s\n' "${PARTS[@]}" | grep -qx "$required"; then
     pass "存在分区 $required"
   else
@@ -105,6 +108,20 @@ if printf '%s\n' "${PARTS[@]}" | grep -qx "mcf_ota"; then
 else
   pass "mcf_ota 已排除"
 fi
+
+# 逻辑分区名 -> 实际分区名。
+# corot 是 vAB，正确产物里叫 system_a / system_dlkm_a；早期 donor 形状的产物是无后缀的。
+# 下游回读必须按实际名字取，否则「布局改对了反而自检失败」，会逼人把命名改回去。
+resolve_part() {
+  local base="$1" cand
+  for cand in "${base}_a" "$base"; do
+    if printf '%s\n' "${PARTS[@]}" | grep -qx "$cand"; then
+      printf '%s' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 # extent 边界：lpdump 的 linear 行是
 #   <分区内起块> .. <分区内止块> linear <设备> <设备偏移(512字节扇区)>
@@ -131,6 +148,160 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# 2.5 布局一致性硬门禁（对照目标机真实分区表）
+#
+# 这一节专门堵 2026-11-30 那次事故：产物 37 个分区 / 全部无槽位后缀 / 2 slots，
+# 而 corot 是 18 个分区 / _a _b / 3 slots，自检却判「全部通过」。
+# 根因是当时的期望值本身取自 donor 机（「分区数 >=8」「存在名为 system 的分区」），
+# 相当于用 donor 的尺子量 donor，布局再错也量得出来。
+# 现在改为对照 scripts/expected-layout-corot.txt —— 该表取自目标机 super 热备实测。
+# 缺基准表直接判失败：不做「跳过即通过」的妥协，那正是事故的成因。
+# ---------------------------------------------------------------------------
+log ""
+log ""
+log "--- 2.5 布局一致性门禁 ---"
+EXPECTED_LAYOUT="${EXPECTED_LAYOUT:-scripts/expected-layout-corot.txt}"
+# 工作目录不是仓库根时（例如从别处调用），退回到脚本自身所在目录找基准表
+if [ ! -f "$EXPECTED_LAYOUT" ]; then
+  _lg_cand="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)/expected-layout-corot.txt"
+  if [ -f "$_lg_cand" ]; then EXPECTED_LAYOUT="$_lg_cand"; fi
+fi
+EXTRA_ALLOW="${EXTRA_ALLOW:-my_product}"
+LG_TMP=$(mktemp -d /tmp/layoutgate.XXXXXX)
+
+# 基准表与实测表都落成「name<TAB>sectors」两份纯文本，比对交给 awk。
+# 刻意不用 bash 关联数组：macOS 自带 bash 3.2 没有 declare -A，会连本机都跑不起来，
+# 而这一节恰恰需要能在本机做回归测试。
+EXP_SLOTS=""
+EXP_DEV_SECTORS=""
+: > "$LG_TMP/exp.tsv"
+if [ -f "$EXPECTED_LAYOUT" ]; then
+  EXP_SLOTS=$(sed -n 's/^metadata_slots=//p' "$EXPECTED_LAYOUT" | head -1)
+  EXP_DEV_SECTORS=$(sed -n 's/^device_sectors=//p' "$EXPECTED_LAYOUT" | head -1)
+  awk '!/^#/ && NF >= 3 && $1 !~ /^metadata_/ {print $1 "\t" $3}' "$EXPECTED_LAYOUT" > "$LG_TMP/exp.tsv"
+fi
+EXP_COUNT=$(wc -l < "$LG_TMP/exp.tsv" | tr -d ' ')
+
+awk '
+  /^[[:space:]]+Name:[[:space:]]/          { if (name != "") print name "\t" tot; name=$2; tot=0; next }
+  /^[[:space:]]+[0-9]+ \.\. [0-9]+ linear/ { tot += ($3 - $1) + 1 }
+  END                                      { if (name != "") print name "\t" tot }
+' "$OUT_DIR/parts_section.txt" > "$LG_TMP/act.tsv"
+ACT_COUNT=$(wc -l < "$LG_TMP/act.tsv" | tr -d ' ')
+
+# (a) 基准表必须存在，且 metadata_slots 必须与目标机一致
+if [ "$EXP_COUNT" -eq 0 ]; then
+  fail "布局基准表缺失或为空：${EXPECTED_LAYOUT}（无基准不得判通过）"
+else
+  log "  基准表: ${EXPECTED_LAYOUT}（$EXP_COUNT 个槽位，metadata_slots=${EXP_SLOTS:-未知}）；实测 $ACT_COUNT 个分区"
+  ACT_SLOTS=$(grep -m1 '^Metadata slot count:' "$OUT_DIR/lpdump.txt" 2>/dev/null | sed 's/.*: //')
+  if [ -z "${ACT_SLOTS:-}" ] || [ -z "$EXP_SLOTS" ]; then
+    fail "读不到 metadata slot count，无法比对槽位数"
+  elif [ "$ACT_SLOTS" = "$EXP_SLOTS" ]; then
+    pass "metadata_slots = ${ACT_SLOTS}（与目标机一致）"
+  else
+    fail "metadata_slots = ${ACT_SLOTS}，目标机为 ${EXP_SLOTS}（写进去会把 vAB 降级成 A-only）"
+  fi
+fi
+
+# (b) 槽位后缀：vAB 机型每个逻辑分区都必须带 _a/_b
+NO_SUFFIX_N=$(awk -F'\t' '$1 !~ /_a$/ && $1 !~ /_b$/' "$LG_TMP/act.tsv" | wc -l | tr -d ' ')
+NO_SUFFIX=$(awk -F'\t' '$1 !~ /_a$/ && $1 !~ /_b$/ {print $1}' "$LG_TMP/act.tsv" | sort | tr '\n' ' ')
+if [ "$NO_SUFFIX_N" -eq 0 ]; then
+  pass "全部 $ACT_COUNT 个分区均带 _a/_b 槽位后缀"
+else
+  fail "$NO_SUFFIX_N 个分区缺槽位后缀（donor 布局特征）：$NO_SUFFIX"
+fi
+
+# (c) 基准表里每个非空分区都必须存在（空槽位 _b 不要求出现）
+MISSING=$(awk -F'\t' '
+  NR==FNR { if ($2+0 > 0) need[$1]=1; next }
+  { seen[$1]=1 }
+  END { for (n in need) if (!(n in seen)) print n }
+' "$LG_TMP/exp.tsv" "$LG_TMP/act.tsv" | sort | tr '\n' ' ')
+MISSING_N=$(echo "$MISSING" | wc -w | tr -d ' ')
+if [ "$EXP_COUNT" -gt 0 ] && [ "$MISSING_N" -eq 0 ]; then
+  pass "基准表内所有非空分区均存在"
+elif [ "$MISSING_N" -gt 0 ]; then
+  fail "缺 $MISSING_N 个基准分区：$MISSING"
+fi
+
+# (d) 白名单外的多余分区（donor 带进来的 lk / preloader_raw / modem / tee 等在这里被拦住）
+UNKNOWN=$(awk -F'\t' -v allow=" $EXTRA_ALLOW " '
+  NR==FNR { base[$1]=1; next }
+  {
+    n=$1; b=n; sub(/_a$/, "", b); sub(/_b$/, "", b)
+    if (!(n in base) && index(allow, " " b " ") == 0) print n
+  }
+' "$LG_TMP/exp.tsv" "$LG_TMP/act.tsv" | sort | tr '\n' ' ')
+UNKNOWN_N=$(echo "$UNKNOWN" | wc -w | tr -d ' ')
+if [ "$UNKNOWN_N" -eq 0 ]; then
+  pass "无多余分区（白名单：${EXTRA_ALLOW}）"
+else
+  fail "$UNKNOWN_N 个分区不在基准表也不在白名单：$UNKNOWN"
+fi
+
+# (e) 必须按字节搬运的分区，扇区数要一模一样——
+#     重打包会让 erofs 膨胀约 1.6%，吃掉尾部本就只剩 101.7 MiB 的余量。
+#     system_dlkm_a 不在其中：它被有意替换成底包空壳（4096 B），尺寸必然缩水。
+for name in vendor_a odm_a vendor_dlkm_a mi_ext_a; do
+  exp=$(awk -F'\t' -v n="$name" '$1 == n {print $2}' "$LG_TMP/exp.tsv")
+  act=$(awk -F'\t' -v n="$name" '$1 == n {print $2}' "$LG_TMP/act.tsv")
+  [ -z "$exp" ] && continue
+  if [ -z "$act" ]; then
+    fail "$name 缺失，无法校验尺寸"
+  elif [ "$exp" = "$act" ]; then
+    pass "$name 扇区数一致（${act}，未被重打包）"
+  else
+    fail "$name 扇区数 $act != 基准 ${exp}（疑似被重打包）"
+  fi
+done
+
+# (f) 槽位 b 应当为空（corot 当前只跑 slot a；填了不一定是错，但必须显式看见）
+FILLED_B=$(awk -F'\t' '$1 ~ /_b$/ && $2+0 > 0 {print $1}' "$LG_TMP/act.tsv" | sort | tr '\n' ' ')
+if [ -z "$FILLED_B" ]; then
+  log "  槽位 b 全为空（符合当前单槽使用状态）"
+else
+  log "  [NOTE] 槽位 b 非空：${FILLED_B}（若是有意做双槽请忽略）"
+fi
+
+# (g) 容量账：所有 _a 分区扇区数之和不得超过设备扇区数
+TOTAL_A=$(awk -F'\t' '$1 ~ /_a$/ {s += $2} END {print s+0}' "$LG_TMP/act.tsv")
+case "${EXP_DEV_SECTORS:-}" in
+  ''|*[!0-9]*) : ;;
+  *)
+    # TOTAL_A=0 说明一个 _a 分区都没有。以前这里会算成「0 扇区，未超限 → PASS」，
+    # 属于典型的空话通过，正好掩盖了 donor 布局这个致命的错。
+    if [ "$TOTAL_A" -eq 0 ]; then
+      fail "看不到任何 _a 分区，容量账无从校验（布局已偏离目标机）"
+    elif [ "$TOTAL_A" -le "$EXP_DEV_SECTORS" ]; then
+      pass "槽位 a 总占用 $TOTAL_A / $EXP_DEV_SECTORS 扇区（余 $(( (EXP_DEV_SECTORS - TOTAL_A) * 512 / 1048576 )) MiB）"
+    else
+      fail "槽位 a 总占用 $TOTAL_A 超出设备 $EXP_DEV_SECTORS 扇区"
+    fi
+    ;;
+esac
+
+# (h) 逐分区尺寸对照表，写进报告便于人工复核
+if [ "$EXP_COUNT" -gt 0 ]; then
+  log "  逐分区尺寸对照（基准 vs 实测，单位扇区；= 相同 / ≠ 不同）："
+  awk -F'\t' '
+    NR==FNR { e[$1]=$2; ord[++k]=$1; next }
+    { a[$1]=$2 }
+    END {
+      for (i = 1; i <= k; i++) {
+        n = ord[i]; av = (n in a) ? a[n] : "—"
+        mark = (av == e[n]) ? "=" : "≠"
+        printf "    %-16s %12s %12s %s\n", n, e[n], av, mark
+      }
+    }
+  ' "$LG_TMP/exp.tsv" "$LG_TMP/act.tsv" > "$LG_TMP/table.txt"
+  while read -r line; do log "$line"; done < "$LG_TMP/table.txt"
+fi
+
+rm -rf "$LG_TMP"
+
+# ---------------------------------------------------------------------------
 # 3. lpunpack 回读
 # ---------------------------------------------------------------------------
 log ""
@@ -138,10 +309,18 @@ log "--- 3. lpunpack 回读逻辑分区 ---"
 TMP=$(mktemp -d /tmp/superchk.XXXXXX)
 mkdir -p "$TMP/unpack"
 UNPACK_OK=0
-if lpunpack --partition=system --partition=system_dlkm "$SUPER_IMG" "$TMP/unpack" >>"$REPORT" 2>&1; then
-  UNPACK_OK=1
-elif lpunpack "$SUPER_IMG" "$TMP/unpack" >>"$REPORT" 2>&1; then
-  UNPACK_OK=1
+SYS_PART=$(resolve_part system || true)
+SDLKM_PART=$(resolve_part system_dlkm || true)
+log "  回读目标: system=${SYS_PART:-<未找到>} system_dlkm=${SDLKM_PART:-<未找到>}"
+if [ -n "${SYS_PART:-}" ] && [ -n "${SDLKM_PART:-}" ]; then
+  if lpunpack --partition="$SYS_PART" --partition="$SDLKM_PART" "$SUPER_IMG" "$TMP/unpack" >>"$REPORT" 2>&1; then
+    UNPACK_OK=1
+  fi
+fi
+if [ "$UNPACK_OK" != 1 ]; then
+  if lpunpack "$SUPER_IMG" "$TMP/unpack" >>"$REPORT" 2>&1; then
+    UNPACK_OK=1
+  fi
 fi
 
 if [ "$UNPACK_OK" = 1 ]; then
@@ -171,7 +350,7 @@ done
 # ---------------------------------------------------------------------------
 log ""
 log "--- 5. /system/bin 条目数 ---"
-SYS_IMG="$TMP/unpack/system.img"
+SYS_IMG="$TMP/unpack/${SYS_PART:-system}.img"
 if [ -f "$SYS_IMG" ]; then
   BIN_DIR="$TMP/bin"
   mkdir -p "$BIN_DIR"
@@ -245,10 +424,10 @@ if [ -f "$SYS_IMG" ]; then
       fi
     done
   else
-    fail "无法从 system.img 解出 /system/bin"
+    fail "无法从 ${SYS_PART:-system} 解出 /system/bin"
   fi
 else
-  fail "回读结果里没有 system.img"
+  fail "回读结果里没有 ${SYS_PART:-system}.img"
 fi
 
 # ---------------------------------------------------------------------------
@@ -259,7 +438,7 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- 8. system_dlkm 与源树一致性 ---"
-SDLKM="$TMP/unpack/system_dlkm.img"
+SDLKM="$TMP/unpack/${SDLKM_PART:-system_dlkm}.img"
 SRC_SDLKM="work/coloros/system_dlkm"
 if [ -f "$SDLKM" ]; then
   pass "system_dlkm 已打进 super（$(stat -c%s "$SDLKM") 字节）"
@@ -289,7 +468,7 @@ if [ -f "$SDLKM" ]; then
     fail "system_dlkm 解包失败"
   fi
 else
-  fail "回读结果里没有 system_dlkm.img"
+  fail "回读结果里没有 ${SDLKM_PART:-system_dlkm}.img"
 fi
 
 # ---------------------------------------------------------------------------
@@ -311,7 +490,10 @@ fi
 log ""
 log "================================================================"
 if [ "$FAIL" = 0 ]; then
-  log "自检结论: 全部通过"
+  # 「自检通过」只代表字节与布局都符合预期，不代表能开机。
+  # 结论文字必须守住这条边界，别让下游把自检绿灯误读成产物可用。
+  log "自检结论: 全部通过（含布局一致性对照 ${EXPECTED_LAYOUT}）"
+  log "注意: 本结论仅覆盖「内容完整 + 布局匹配」，不代表可启动。启动验证属 M3，另计。"
   log "================================================================"
   rm -rf "$TMP"
   exit 0
