@@ -180,6 +180,12 @@ jobs:
       - name: 修复 fstab
         run: bash scripts/fix-fstab.sh
 
+      - name: 体检（打包前）
+        continue-on-error: true
+        env:
+          SUPER_SIZE: ${{ env.CFG_PACK_SUPER_SIZE }}
+        run: bash scripts/preflight.sh
+
       - name: 打包
         env:
           PACK_MODE: ${{ env.CFG_PACK_MODE }}
