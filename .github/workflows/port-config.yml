@@ -4,19 +4,19 @@
 
 device:
   # 机型代号
-  model: "cannon"
+  model: "corot"
   # 系统名
-  system_name: "ColorOS"
+  system_name: "ColorOS17"
   # 挖孔坐标（留空跳过）
   punch_hole_position: ""
   # 芯片平台（留空自动检测）
-  soc_model: ""
+  soc_model: "MT6985"
   # 序列号（留空自动读取）
   serial_no: ""
 
 root:
-  # 是否集成 KernelSU
-  enable: true
+  # 是否集成 KernelSU（首版先关闭，直接用底包内核保开机）
+  enable: false
   # Root 方案：kernelsu-next / kernelsu
   type: "kernelsu-next"
   # KernelSU 版本（留空用最新）
@@ -28,9 +28,9 @@ kernel_patch:
 
 pack:
   # 打包模式：zip / super / both
-  mode: "both"
-  # super 分区大小（字节）
-  super_size: "8589934592"
+  mode: "super"
+  # super 分区大小（字节，corot = 9663676416）
+  super_size: "9663676416"
 
 debloat:
   ad: true
@@ -68,7 +68,7 @@ replace:
 
 fix:
   openid: false
-  selinux: false
+  selinux: true
   audio: false
   vibrator: false
   hdr: false

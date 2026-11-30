@@ -31,6 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 清理云端磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/share/chromium || true
+          df -h
+
       - name: 读取配置
         run: |
           python3 << 'PYEOF'
@@ -51,16 +56,33 @@ jobs:
       - name: 安装依赖
         run: |
           sudo apt update
-          sudo apt install -y python3 python3-pip unzip zip aria2 \
+          sudo apt install -y python3 python3-pip unzip zip aria2 p7zip-full \
             android-sdk-libsparse-utils erofs-utils simg2img img2simg \
             brotli lz4 xz-utils u-boot-tools
           pip3 install protobuf pyyaml
+
+          curl -fL "https://github.com/ssut/payload-dumper-go/releases/download/2.1.0/payload-dumper-go_2.1.0_linux_amd64.tar.gz" -o /tmp/pdg.tar.gz
+          tar -xzf /tmp/pdg.tar.gz -C /tmp payload-dumper-go
+          sudo install -m 755 /tmp/payload-dumper-go /usr/local/bin/payload-dumper-go
+
+          for bin in lpunpack lpmake lpdump; do
+            curl -fL "https://raw.githubusercontent.com/ravindu644/android-lptools-static-x86_64/main/${bin}" -o "/tmp/${bin}"
+            sudo install -m 755 "/tmp/${bin}" "/usr/local/bin/${bin}"
+          done
+
+          git clone --depth 1 https://github.com/Familyye/OplusUpdater.git /tmp/OplusUpdater
+          (cd /tmp/OplusUpdater && go build -o /tmp/oplus-updater ./cmd/updater)
+          sudo install -m 755 /tmp/oplus-updater /usr/local/bin/oplus-updater
+          rm -rf /tmp/pdg.tar.gz /tmp/payload-dumper-go /tmp/OplusUpdater /tmp/oplus-updater
 
       - name: 下载固件
         run: bash scripts/download.sh "${{ inputs.base_rom_url }}" "${{ inputs.coloros_url }}"
 
       - name: 解包
-        run: bash scripts/unpack.sh
+        run: |
+          bash scripts/unpack.sh
+          rm -rf work/download
+          df -h
 
       - name: 分析内核配置
         env:
@@ -188,6 +210,20 @@ jobs:
           PAN123_CLIENT_SECRET: ${{ secrets.PAN123_CLIENT_SECRET }}
         run: bash scripts/upload-pan123.sh
 
+      - name: 拆分大文件以适配 Release 2GB 限制
+        if: env.CFG_UPLOAD_RELEASE == 'true'
+        run: |
+          cd work/output
+          for f in *.zip *.img; do
+            [ -f "$f" ] || continue
+            size=$(stat -c%s "$f")
+            if [ "$size" -gt 1992294400 ]; then
+              7z a -v1900m -mx0 "${f}.7z" "$f"
+              rm -f "$f"
+            fi
+          done
+          ls -lh
+
       - name: 上传到 Release
         if: env.CFG_UPLOAD_RELEASE == 'true'
         uses: softprops/action-gh-release@v1
@@ -195,8 +231,7 @@ jobs:
           tag_name: ${{ env.CFG_DEVICE_MODEL }}-${{ env.CFG_DEVICE_SYSTEM_NAME }}-${{ github.run_number }}
           name: "${{ env.CFG_DEVICE_MODEL }} ${{ env.CFG_DEVICE_SYSTEM_NAME }} #${{ github.run_number }}"
           files: |
-            work/output/*.zip
-            work/output/*.img
+            work/output/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
