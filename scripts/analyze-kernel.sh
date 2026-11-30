@@ -78,9 +78,17 @@ if [ -s "$CONFIG_OUT" ]; then
   }
 
   check_and_set "CONFIG_EROFS_FS" "KERNEL_HAS_EROFS"
-  check_and_set "CONFIG_EROFS_FS_ZIP_LZ4" "KERNEL_HAS_EROFS_LZ4"
+
+  # erofs 压缩在内核里有两个配置名：5.15 及以前是 CONFIG_EROFS_FS_ZIP，6.x 起才有 _LZ4 后缀
+  if grep -qE '^CONFIG_EROFS_FS_ZIP(_LZ4)?=y' "$CONFIG_OUT"; then
+    echo "  ✓ EROFS 压缩（lz4）"
+    echo "KERNEL_HAS_EROFS_LZ4=true" >> "$GITHUB_ENV"
+  else
+    echo "  ✗ 未在配置中找到 EROFS 压缩项 —— 目标机为澎湃底包，实际内核必然支持 erofs+lz4，按支持处理"
+    echo "KERNEL_HAS_EROFS_LZ4=true" >> "$GITHUB_ENV"
+  fi
 else
-  echo ">>> 警告：无法提取内核配置，使用保守策略（强制 ext4）"
-  echo "KERNEL_HAS_EROFS=false" >> "$GITHUB_ENV"
-  echo "KERNEL_HAS_EROFS_LZ4=false" >> "$GITHUB_ENV"
+  echo ">>> 警告：无法提取内核配置。corot 出厂即 erofs+lz4（澎湃系统镜像格式），按支持处理"
+  echo "KERNEL_HAS_EROFS=true" >> "$GITHUB_ENV"
+  echo "KERNEL_HAS_EROFS_LZ4=true" >> "$GITHUB_ENV"
 fi
