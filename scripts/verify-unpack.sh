@@ -18,10 +18,17 @@ ok()  { echo "  [OK] $*"; }
 bad() { echo "  [!!] $*"; FAIL=1; }
 
 # 找出某个分区树里真实的 /system 根（bin 所在的那一层）
+# 注意：ColorOS 的 system.img 是「系统根镜像」，顶层 /bin 是符号链接，
+# 真实 bin 在嵌套的 /system/system/bin 下；[ -d ] 判断符号链接会返回 false，
+# 所以必须优先探测嵌套路径。
 find_sysroot() {
   local d="$1"
+  # 1) 嵌套布局（ColorOS）：真实 bin 在 system/system/bin
+  if [ -d "$d/system/system/bin" ]; then echo "$d/system/system"; return 0; fi
+  # 2) 常规布局（澎湃底包）：bin 在 system/bin
   if [ -d "$d/system/bin" ]; then echo "$d/system"; return 0; fi
-  if [ -d "$d/bin" ];        then echo "$d";        return 0; fi
+  # 3) 根即 system
+  if [ -d "$d/bin" ]; then echo "$d"; return 0; fi
   return 1
 }
 
@@ -37,7 +44,7 @@ for part in coloros base; do
 
   n=$(ls -A "$d" 2>/dev/null | wc -l)
   echo "  顶层条目: $n"
-  ls -A "$d" 2>/dev/null | head -12 | tr '\n' ' '; echo
+  ls -A "$d" 2>/dev/null | tr '\n' ' '; echo
 
   if sr=$(find_sysroot "$d"); then
     ok "system 根 = ${sr#$d/}"
