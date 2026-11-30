@@ -249,14 +249,30 @@ jobs:
 
       - name: 上传到 Release
         if: env.CFG_UPLOAD_RELEASE == 'true'
-        uses: softprops/action-gh-release@v1
-        with:
-          tag_name: ${{ env.CFG_DEVICE_MODEL }}-${{ env.CFG_DEVICE_SYSTEM_NAME }}-${{ github.run_number }}
-          name: "${{ env.CFG_DEVICE_MODEL }} ${{ env.CFG_DEVICE_SYSTEM_NAME }} #${{ github.run_number }}"
-          files: |
-            work/output/*
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -uo pipefail
+          TAG="${CFG_DEVICE_MODEL}-${CFG_DEVICE_SYSTEM_NAME}-${GITHUB_RUN_NUMBER}"
+          echo ">>> 目标 tag: $TAG"
+          gh release create "$TAG" --title "${CFG_DEVICE_MODEL} ${CFG_DEVICE_SYSTEM_NAME} #${GITHUB_RUN_NUMBER}" --notes "自动构建，分卷用 7z 合并" 2>/dev/null || true
+
+          failed=0
+          for f in work/output/*; do
+            [ -f "$f" ] || continue
+            echo ">>> 上传 $(basename "$f") ($(( $(stat -c%s "$f") / 1048576 )) MB)"
+            ok=0
+            for i in 1 2 3 4 5; do
+              if gh release upload "$TAG" "$f" --clobber; then ok=1; break; fi
+              echo "    第 $i 次失败，10 秒后重试"
+              sleep 10
+            done
+            [ "$ok" = "0" ] && { echo "    !! 上传失败: $f"; failed=1; }
+          done
+
+          echo ">>> 产物清单"
+          gh release view "$TAG"
+          [ "$failed" = "0" ] || exit 1
 
       - name: 上传到 R2
         if: env.CFG_UPLOAD_R2 == 'true'
