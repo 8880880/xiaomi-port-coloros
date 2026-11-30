@@ -1,0 +1,141 @@
+name: Preflight (预检)
+
+# 只跑「下载 → 解包 → 全部处理步骤 → 体检」，不产出最终包。
+# 目的：把所有会踩的坑一次性暴露，避免「改一处、跑 40 分钟、再发现下一个」。
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_rom_url:
+        description: 'MIUI/澎湃底包直链'
+        required: true
+        default: 'https://cdnorg.d.miui.com/OS3.0.305.0.WMLCNXM/corot-ota_full-OS3.0.305.0.WMLCNXM-user-16.0-4beff56444.zip'
+      coloros_url:
+        description: 'ColorOS donor 包直链（或 romprovider 中转链接）'
+        required: true
+
+jobs:
+  preflight:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 清理云端磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /usr/local/share/chromium || true
+          df -h /
+
+      - name: 读取配置
+        run: |
+          python3 << 'PYEOF'
+          import yaml, os
+          with open('.github/workflows/port-config.yml') as f:
+              cfg = yaml.safe_load(f)
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              def walk(prefix, d):
+                  for k, v in d.items():
+                      key = f"{prefix}_{k}".upper() if prefix else k.upper()
+                      if isinstance(v, dict):
+                          walk(key, v)
+                      else:
+                          if isinstance(v, list):
+                              v = ",".join(str(x) for x in v)
+                          f.write(f"CFG_{key}={v}\n")
+              walk("", cfg)
+          PYEOF
+
+      - name: 安装依赖
+        run: |
+          sudo apt update
+          sudo apt install -y python3 python3-pip unzip zip aria2 p7zip-full attr \
+            android-sdk-libsparse-utils erofs-utils simg2img img2simg \
+            brotli lz4 xz-utils u-boot-tools
+          pip3 install protobuf pyyaml
+
+          curl -fL "https://github.com/ssut/payload-dumper-go/releases/download/2.1.0/payload-dumper-go_2.1.0_linux_amd64.tar.gz" -o /tmp/pdg.tar.gz
+          tar -xzf /tmp/pdg.tar.gz -C /tmp payload-dumper-go
+          sudo install -m 755 /tmp/payload-dumper-go /usr/local/bin/payload-dumper-go
+
+          for bin in lpunpack lpmake lpdump; do
+            curl -fL "https://raw.githubusercontent.com/ravindu644/android-lptools-static-x86_64/main/${bin}" -o "/tmp/${bin}"
+            sudo install -m 755 "/tmp/${bin}" "/usr/local/bin/${bin}"
+          done
+
+      - name: 下载固件
+        run: bash scripts/download.sh "${{ inputs.base_rom_url }}" "${{ inputs.coloros_url }}"
+
+      - name: 解包
+        run: |
+          bash scripts/unpack.sh
+          rm -rf work/download
+          df -h
+
+      - name: 合并分区（应用 from_base / exclude 策略）
+        run: bash scripts/merge-partitions.sh
+
+      - name: 精简 APP
+        env:
+          DEBLOAT_AD: ${{ env.CFG_DEBLOAT_AD }}
+          DEBLOAT_APP_MARKET: ${{ env.CFG_DEBLOAT_APP_MARKET }}
+          DEBLOAT_GAME_CENTER: ${{ env.CFG_DEBLOAT_GAME_CENTER }}
+          DEBLOAT_BROWSER: ${{ env.CFG_DEBLOAT_BROWSER }}
+          DEBLOAT_CONTENT_EXT: ${{ env.CFG_DEBLOAT_CONTENT_EXT }}
+          DEBLOAT_THEME_STORE: ${{ env.CFG_DEBLOAT_THEME_STORE }}
+          DEBLOAT_VOICE_ASSISTANT: ${{ env.CFG_DEBLOAT_VOICE_ASSISTANT }}
+          DEBLOAT_MUSIC: ${{ env.CFG_DEBLOAT_MUSIC }}
+          DEBLOAT_VIDEO: ${{ env.CFG_DEBLOAT_VIDEO }}
+          DEBLOAT_FEEDBACK: ${{ env.CFG_DEBLOAT_FEEDBACK }}
+          DEBLOAT_OTA: ${{ env.CFG_DEBLOAT_OTA }}
+        run: bash scripts/debloat.sh
+
+      - name: 替换默认应用
+        env:
+          REPLACE_BROWSER: ${{ env.CFG_REPLACE_BROWSER_ENABLE }}
+          REPLACE_BROWSER_URL: ${{ env.CFG_REPLACE_BROWSER_URL }}
+          REPLACE_GALLERY: ${{ env.CFG_REPLACE_GALLERY_ENABLE }}
+          REPLACE_GALLERY_URL: ${{ env.CFG_REPLACE_GALLERY_URL }}
+          REPLACE_FILE_MANAGER: ${{ env.CFG_REPLACE_FILE_MANAGER_ENABLE }}
+          REPLACE_FILE_MANAGER_URL: ${{ env.CFG_REPLACE_FILE_MANAGER_URL }}
+        run: bash scripts/replace-apps.sh
+
+      - name: 系统级修复
+        env:
+          FIX_OPENID: ${{ env.CFG_FIX_OPENID }}
+          FIX_SELINUX: ${{ env.CFG_FIX_SELINUX }}
+          FIX_AUDIO: ${{ env.CFG_FIX_AUDIO }}
+          FIX_VIBRATOR: ${{ env.CFG_FIX_VIBRATOR }}
+          FIX_HDR: ${{ env.CFG_FIX_HDR }}
+          FIX_WECHAT_SCAN: ${{ env.CFG_FIX_WECHAT_SCAN }}
+          FIX_WALLPAPER: ${{ env.CFG_FIX_WALLPAPER }}
+          FIX_COLOR_TEMP: ${{ env.CFG_FIX_COLOR_TEMP }}
+          FIX_NFC: ${{ env.CFG_FIX_NFC }}
+          FIX_MODEM: ${{ env.CFG_FIX_MODEM }}
+        run: bash scripts/system-fixes.sh
+
+      - name: 应用机型补丁
+        env:
+          DEVICE_MODEL: ${{ env.CFG_DEVICE_MODEL }}
+          PUNCH_HOLE_POSITION: ${{ env.CFG_DEVICE_PUNCH_HOLE_POSITION }}
+          SOC_MODEL: ${{ env.CFG_DEVICE_SOC_MODEL }}
+          SERIAL_NO: ${{ env.CFG_DEVICE_SERIAL_NO }}
+          REPLACE_SELINUX: ${{ env.CFG_PATCH_REPLACE_SELINUX }}
+          PATCH_FIRST_API_LEVEL: ${{ env.CFG_PATCH_FIRST_API_LEVEL }}
+          PATCH_OPENID: ${{ env.CFG_PATCH_OPENID }}
+        run: bash scripts/apply-patches.sh
+
+      - name: 修复 fstab
+        run: bash scripts/fix-fstab.sh
+
+      - name: 体检
+        env:
+          SUPER_SIZE: ${{ env.CFG_PACK_SUPER_SIZE }}
+        run: bash scripts/preflight.sh
+
+      - name: 上传体检报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preflight-report
+          path: /tmp/preflight.txt
+          retention-days: 14

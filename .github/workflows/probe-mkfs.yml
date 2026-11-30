@@ -1,0 +1,52 @@
+name: Probe Mkfs Args
+
+on:
+  workflow_dispatch:
+
+jobs:
+  mkfs:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: 安装工具
+        run: |
+          sudo apt update -qq
+          sudo apt install -y erofs-utils attr
+          echo "=== mkfs.erofs -V ==="
+          mkfs.erofs -V 2>&1 | head -3
+          echo "=== mkfs.erofs -h ==="
+          mkfs.erofs -h 2>&1 | head -60
+
+      - name: 准备素材
+        run: |
+          mkdir -p /tmp/src/etc /tmp/src/bin
+          echo hello > /tmp/src/etc/a.txt
+          seq 1 200000 > /tmp/src/bin/big.txt
+          df -h /
+
+      - name: 组合测试
+        run: |
+          try() {
+            name="$1"; shift
+            echo "--- $name"
+            rm -f /tmp/out.img
+            if mkfs.erofs "$@" /tmp/out.img /tmp/src 2>/tmp/e.txt; then
+              echo "  OK  $(du -m /tmp/out.img | cut -f1) MB"
+            else
+              echo "  FAIL: $(head -3 /tmp/e.txt | tr '\n' ' ')"
+            fi
+          }
+          try "A -zlz4 + all-root"          -z lz4 --all-root -b 4096
+          try "B -zlz4 (紧凑写法)"           -zlz4 --all-root -b 4096
+          try "C -z lz4 无 all-root"         -z lz4 -b 4096
+          try "D -zlz4hc,9"                 -z lz4hc,9 --all-root -b 4096
+          try "E + mount-point"             -z lz4 --all-root -b 4096 --mount-point=/system
+          try "F + 时间戳"                   -z lz4 --all-root -b 4096 -T 1230768000
+          echo "--- G 检查构建出的镜像能否读出"
+          fsck.erofs /tmp/out.img 2>&1 | head -3
+
+      - name: lpmake 版本
+        run: |
+          curl -fL "https://raw.githubusercontent.com/ravindu644/android-lptools-static-x86_64/main/lpmake" -o /tmp/lpmake
+          chmod +x /tmp/lpmake
+          /tmp/lpmake --help 2>&1 | head -12
