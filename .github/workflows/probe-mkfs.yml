@@ -36,12 +36,13 @@ jobs:
               echo "  FAIL: $(head -3 /tmp/e.txt | tr '\n' ' ')"
             fi
           }
-          try "A -zlz4 + all-root"          -z lz4 --all-root -b 4096
-          try "B -zlz4 (紧凑写法)"           -zlz4 --all-root -b 4096
-          try "C -z lz4 无 all-root"         -z lz4 -b 4096
-          try "D -zlz4hc,9"                 -z lz4hc,9 --all-root -b 4096
-          try "E + mount-point"             -z lz4 --all-root -b 4096 --mount-point=/system
-          try "F + 时间戳"                   -z lz4 --all-root -b 4096 -T 1230768000
+          try "A -zlz4"                      -zlz4
+          try "B -z lz4"                     -z lz4
+          try "C -zlz4 + all-root"           -zlz4 --all-root
+          try "D + 时间戳"                    -zlz4 --all-root -T 1230768000
+          try "E + mount-point"              -zlz4 --all-root -T 1230768000 --mount-point=/system
+          try "F lz4hc,9"                    -zlz4hc,9 --all-root
+          try "G 无压缩基线"                    -T 1230768000
           echo "--- G 检查构建出的镜像能否读出"
           fsck.erofs /tmp/out.img 2>&1 | head -3
 
