@@ -70,7 +70,7 @@ fi
 # ---------------------------------------------------------------------------
 log ""
 log "--- 2. 逻辑分区清单与 extent ---"
-mapfile -t PARTS < <(grep '^  Name: ' "$OUT_DIR/lpdump.txt" | awk '{print $2}')
+mapfile -t PARTS < <(grep -E '^[[:space:]]+Name:[[:space:]]' "$OUT_DIR/lpdump.txt" | awk '{print $2}')
 PART_COUNT=${#PARTS[@]}
 log "  分区数: $PART_COUNT"
 log "  清单: ${PARTS[*]:-<空>}"
@@ -215,7 +215,7 @@ if [ -f "$SYS_IMG" ]; then
     # -----------------------------------------------------------------------
     log ""
     log "--- 7. SELinux 标签 ---"
-    LABELED=$(find "$BIN_DIR" -exec getfattr -n security.selinux --only-values {} \; 2>/dev/null | grep -c "u:object_r:" || true)
+    LABELED=$(find "$BIN_DIR" -exec getfattr -h -n security.selinux --only-values {} \; 2>/dev/null | grep -c "u:object_r:" || true)
     TOTAL=$(find "$BIN_DIR" -mindepth 1 | wc -l)
     log "  带标签条目: $LABELED / $TOTAL"
     if [ "$LABELED" -ge $((TOTAL * 95 / 100)) ] && [ "$LABELED" -gt 0 ]; then
@@ -225,7 +225,7 @@ if [ -f "$SYS_IMG" ]; then
     fi
 
     for f in init toybox; do
-      lbl=$(getfattr -n security.selinux --only-values "$BIN_DIR/$f" 2>/dev/null || true)
+      lbl=$(getfattr -h -n security.selinux --only-values "$BIN_DIR/$f" 2>/dev/null || true)
       if [ -n "$lbl" ]; then
         log "    $f → $lbl"
       else
@@ -249,11 +249,13 @@ if [ -f "$SDLKM" ]; then
   pass "system_dlkm 已打进 super（$(stat -c%s "$SDLKM") 字节）"
   mkdir -p "$TMP/sdlkm"
   modules=$(fsck.erofs --path=/lib/modules --extract="$TMP/sdlkm" "$SDLKM" >/dev/null 2>&1 && find "$TMP/sdlkm" -name '*.ko' | wc -l || echo 0)
-  log "  模块数量: $modules"
-  if [ "$modules" -gt 0 ]; then
-    pass "system_dlkm 内含 $modules 个 .ko"
+  nfiles=$(find "$TMP/sdlkm" -type f 2>/dev/null | wc -l)
+  log "  文件数: $nfiles，其中 .ko: $modules"
+  if [ "$nfiles" -gt 0 ]; then
+    pass "system_dlkm 非空（$nfiles 个文件 / $modules 个 .ko）"
+    [ "$modules" -eq 0 ] && log "  注意: 没有 .ko，模块可能在 vendor_dlkm，本身不算错误"
   else
-    fail "system_dlkm 里没有 .ko，来源可疑"
+    fail "system_dlkm 解出来是空的"
   fi
 else
   fail "回读结果里没有 system_dlkm.img"

@@ -190,49 +190,9 @@ jobs:
 
       - name: 解包后门禁（拦住 erofs 解包丢文件）
         run: |
-          set -uo pipefail
-          fail=0
-          echo "=== 解包结果检查 ==="
-          for part in coloros base; do
-            d="work/$part"
-            if [ ! -d "$d" ]; then echo "!! $d 不存在"; fail=1; continue; fi
-            echo "--- $part ---"
-            for sub in system/bin system/framework system/etc; do
-              if [ -d "$d/$sub" ]; then
-                n=$(ls -A "$d/$sub" | wc -l)
-                printf "  %-22s %6s 条\n" "$sub" "$n"
-                [ "$n" -gt 0 ] || { echo "    ! 空目录，解包丢文件"; fail=1; }
-              fi
-            done
-          done
-
-          if [ -d work/coloros/system/bin ]; then
-            n=$(ls -A work/coloros/system/bin | wc -l)
-            echo "coloros/system/bin = $n 条（donor 基线 432）"
-            [ "$n" -eq 432 ] || { echo "!! 期望 432 条，实际 $n 条"; fail=1; }
-            for f in init toybox linker64; do
-              if [ -e "work/coloros/system/bin/$f" ] || [ -L "work/coloros/system/bin/$f" ]; then
-                echo "  OK $f"
-              else
-                echo "  !! 缺 $f"; fail=1
-              fi
-            done
-          fi
-
-          # SELinux 标签抽样：root 解包应当把 security.selinux 还原回来
-          if [ -f work/coloros/system/bin/init ]; then
-            lbl=$(getfattr -n security.selinux --only-values work/coloros/system/bin/init 2>/dev/null || true)
-            echo "system/bin/init 标签: ${lbl:-<无>}"
-            [ -n "$lbl" ] || { echo "!! 解包没有还原 SELinux 标签"; fail=1; }
-          fi
-
-          # 记录合并前 system_dlkm 的指纹，用于合并后比对来源
-          if [ -d work/coloros/system_dlkm ]; then
-            ( cd work/coloros/system_dlkm && find . -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum ) > work/pre_merge_system_dlkm.sha
-            echo "合并前 system_dlkm 指纹: $(cat work/pre_merge_system_dlkm.sha)"
-          fi
-
-          exit "$fail"
+          # 必须以 root 跑：解出来的分区根目录是 0700 root，
+          # 普通用户 [ -d .../system/bin ] 会静默返回 false，检查会被整段跳过。
+          sudo -E bash scripts/verify-unpack.sh
 
       - name: 分析内核配置
         env:
@@ -273,48 +233,7 @@ jobs:
 
       - name: 合并结果验证（system_dlkm 来源 / mcf_ota 排除）
         run: |
-          set -uo pipefail
-          fail=0
-          echo "=== system_dlkm 来源 ==="
-          manifests() { ( cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 ); }
-          if [ -d work/coloros/system_dlkm ] && [ -d work/base/system_dlkm ]; then
-            cur=$(manifests work/coloros/system_dlkm)
-            base=$(manifests work/base/system_dlkm)
-            pre=$(cat work/pre_merge_system_dlkm.sha 2>/dev/null | cut -d' ' -f1)
-            echo "  现在  : $cur"
-            echo "  底包  : $base"
-            echo "  合并前: $pre"
-            [ "$cur" = "$base" ] && echo "  OK 与底包逐字节一致（已被底包替换）" || { echo "  !! 与底包不一致，替换没生效"; fail=1; }
-            [ "$cur" != "$pre" ] && echo "  OK 与合并前不同（确实发生了替换）" || { echo "  !! 与合并前相同，说明没替换"; fail=1; }
-          else
-            echo "  !! system_dlkm 目录缺失"; fail=1
-          fi
-
-          echo "=== vendor / odm 来源 ==="
-          for p in vendor odm; do
-            if cmp -s "work/coloros/$p/etc/build.prop" "work/base/$p/etc/build.prop" 2>/dev/null; then
-              echo "  OK $p 的 build.prop 来自底包"
-            elif [ -f "work/coloros/$p/etc/build.prop" ]; then
-              echo "  !! $p 的 build.prop 与底包不同"
-              fail=1
-            else
-              echo "  - $p 无 build.prop，跳过"
-            fi
-          done
-
-          echo "=== mcf_ota 排除 ==="
-          if [ -e work/coloros/mcf_ota ] || [ -e work/coloros/mcf_ota.img ]; then
-            echo "  !! mcf_ota 仍在待打包目录里"; fail=1
-          else
-            echo "  OK mcf_ota 已剔除"
-          fi
-          for p in my_stock my_bigball my_engineering my_region; do
-            [ -e "work/coloros/$p" ] && { echo "  !! $p 未被排除"; fail=1; }
-          done
-
-          echo "=== 待打包分区 ==="
-          du -sm work/coloros/*/ 2>/dev/null | sort -rn | head -20
-          exit "$fail"
+          sudo -E bash scripts/verify-merge.sh
 
       - name: 精简 APP
         env:
